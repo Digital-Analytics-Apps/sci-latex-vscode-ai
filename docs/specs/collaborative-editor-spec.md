@@ -26,6 +26,7 @@
 8. [Compilation Manifest Hash: Cache Determinístico de Compilação](#8-compilation-manifest-hash-cache-determinístico-de-compilação)
 9. [Snapshot Pruning: Política de Retenção e Auditoria](#9-snapshot-pruning-política-de-retenção-e-auditoria)
 10. [Matriz de Testes de Falhas Reais & Critérios de Aceitação](#10-matriz-de-testes-de-falhas-reais--critérios-de-aceitação)
+11. [Gestão de Ativos, Ações da Árvore & Visualizadores de Mídia](#11-gestão-de-ativos-ações-da-árvore--visualizadores-de-mídia)
 
 ---
 
@@ -746,3 +747,94 @@ A promoção do código para o status `VALIDADO` exige aprovação nos seguintes
 | **T08** | Cache de Compilação | Usuário clica em compilar duas vezes sem alterar o texto. | Segunda requisição retorna em $< 50$ms com PDF servido diretamente do cache MinIO. |
 | **T09** | Imunidade no Pruning | Execução de rotina de limpeza sobre projeto antigo com Release formal. | Snapshots de Release e RC permanecem 100% intactos no PostgreSQL. |
 | **T10** | ACK Perdido na Reconexão | Cliente envia delta; servidor aceita; rede cai antes do ACK; cliente reconecta. | Protocolo PULL-First detecta o próprio `clientID`, avança a versão e não duplica caracteres. |
+
+---
+
+## 11. Gestão de Ativos, Ações da Árvore & Visualizadores de Mídia
+
+### 11.1 Taxonomia de Arquivos do Projeto (`ProjectFileType`)
+O editor classifica e trata os nós da árvore com base em sua semântica de conteúdo, aplicando resolução estrita no frontend e backend:
+
+```typescript
+export type ProjectFileType = 'tex' | 'bib' | 'style' | 'image' | 'pdf' | 'folder' | 'other';
+```
+
+A resolução de tipo utiliza inferência defensiva orientada pela extensão do arquivo, sobrepondo classificações genéricas (`binary` ou `other`):
+* **`tex`**: `.tex` (arquivo principal e módulos seccionais LaTeX).
+* **`bib`**: `.bib` (bases bibliográficas BibTeX).
+* **`style`**: `.sty`, `.cls` (arquivos de pacote de estilo e classe documental).
+* **`image`**: `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg` (figuras, gráficos e diagramas armazenados no MinIO).
+* **`pdf`**: `.pdf` (documentos suplementares, referências pré-publicadas e figuras vetoriais compiladas).
+* **`other`**: Arquivos auxiliares diversos.
+
+---
+
+### 11.2 Menu Contextual da Árvore de Arquivos (`FileTreeSidebar`)
+Para substituir o botão estático de lixeira e o diálogo nativo `window.confirm()`, a árvore adota o padrão de menu suspenso ancorado:
+
+1. **Gatilho de Ações (`MoreVertical`):**
+   * Cada nó da árvore exibe um `IconButton` com ícone de três pontinhos verticais (`MoreVertical`, 14px), ativado via hover ou quando o menu estiver aberto.
+   * Totalmente acessível via teclado (`aria-label="Opções do arquivo {fileName}"`).
+2. **Opções do Menu (`MuiMenu`):**
+   * **Baixar arquivo (`Download`):** Disponível para qualquer arquivo (inclusive `main.tex`).
+   * **Copiar snippet LaTeX (`Copy`):** Disponível condicionalmente para arquivos do tipo `image`, gerando o bloco `\begin{figure}[htbp]...\end{figure}`.
+   * **Excluir arquivo (`Trash2`):** Exibido para todos os arquivos que não sejam o ponto de entrada principal (`!file.isMain`). Ação estilizada em vermelho (`color: 'error.main'`).
+3. **Modal de Confirmação de Exclusão (`Dialog`):**
+   * Implementado com `MuiDialog` estilizado e não-bloqueante.
+   * Cabeçalho de atenção com ícone `AlertTriangle`.
+   * Corpo textual exibindo o nome exato do arquivo a ser destruído e alerta de que a ação é irreversível.
+   * Botões de ação: *"Cancelar"* (foco padrão) e *"Excluir"* (cor de erro, com `CircularProgress` durante a execução da mutação).
+
+---
+
+### 11.3 Mecanismo de Download Seguro de Arquivos
+O download opera através de blob seguro com preservação de cabeçalhos de autenticação (`Authorization: Bearer <token>`):
+* **Para ativos gerenciados (`file.id` no MinIO):**
+  ```typescript
+  const response = await httpClient.get(`/documents/${documentId}/files/${file.id}/raw`, {
+    responseType: 'blob',
+  });
+  const blobUrl = URL.createObjectURL(response.data);
+  const anchor = document.createElement('a');
+  anchor.href = blobUrl;
+  anchor.download = file.name;
+  anchor.click();
+  URL.revokeObjectURL(blobUrl);
+  ```
+* **Para o documento principal (`main.tex`):**
+  O download instancia um `Blob([documentContent], { type: 'text/x-tex;charset=utf-8' })` e dispara o download imediato, garantindo paridade com a versão mais recente em edição.
+
+---
+
+### 11.4 Workspace Polimórfico de Visualização (`EditorWorkspace`)
+A área central do editor chaveia a renderização em função do tipo de arquivo ativo na aba selecionada (`EditorTabBar`):
+
+```tsx
+{activeFileType === 'image' ? (
+  <EditorImageViewer
+    documentId={documentId}
+    file={activeProjectFile}
+    onInsertSnippet={handleInsertSnippet}
+  />
+) : activeFileType === 'pdf' ? (
+  <EditorPdfDocumentViewer
+    documentId={documentId}
+    file={activeProjectFile}
+  />
+) : (
+  <CodeMirrorEditor
+    key={`${activeFile}-${userId}`}
+    content={currentEditorContent}
+    ...
+  />
+)}
+```
+
+* **`EditorImageViewer`:**
+  * Preview centralizado com fundo xadrez sutil para transparência PNG/SVG.
+  * Controles de zoom (Zoom In, Zoom Out, 100%, Fit).
+  * Painel de propriedades: dimensões reais, peso em KB e MIME type.
+  * Botões de ação direta: "Baixar Imagem" e "Copiar Código LaTeX".
+* **`EditorPdfDocumentViewer`:**
+  * Renderizador de visualização de arquivos PDF anexos ao artigo acadêmico (desacoplado do painel `PdfPreview` que exibe a saída compilada do LaTeX).
+  * Permite consulta lado a lado de referências científicas durante a produção textual.

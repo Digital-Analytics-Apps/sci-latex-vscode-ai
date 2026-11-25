@@ -356,37 +356,16 @@ export function useCollabWebSocket({
     [safeSend]
   );
 
-  const cursorThrottleTimerRef = useRef<number | null>(null);
-  const pendingCursorRef = useRef<{
-    position: number;
-    file: string;
-    selectionStart?: number;
-    selectionEnd?: number;
-  } | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (cursorThrottleTimerRef.current !== null) {
-        clearTimeout(cursorThrottleTimerRef.current);
-      }
-    };
-  }, []);
-
   const sendCursorMove = useCallback(
     (position: number, file: string, selectionStart?: number, selectionEnd?: number) => {
-      pendingCursorRef.current = { position, file, selectionStart, selectionEnd };
-      if (cursorThrottleTimerRef.current === null) {
-        cursorThrottleTimerRef.current = window.setTimeout(() => {
-          cursorThrottleTimerRef.current = null;
-          if (pendingCursorRef.current) {
-            safeSend({
-              type: 'CURSOR_MOVE',
-              ...pendingCursorRef.current,
-            });
-            pendingCursorRef.current = null;
-          }
-        }, 80);
-      }
+      const targetFile = file || activeFileRef.current || 'main.tex';
+      safeSend({
+        type: 'CURSOR_MOVE',
+        position,
+        selectionStart,
+        selectionEnd,
+        file: targetFile,
+      });
     },
     [safeSend]
   );

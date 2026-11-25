@@ -342,7 +342,6 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
       }
 
       setOperations((prev) => [op, ...prev.slice(0, 49)]);
-      setSaveStatus('pending_debounce');
     },
     []
   );
@@ -399,7 +398,6 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
         editorStateCache.removeFileState(targetFile);
         delete fileContentsRef.current[targetFile];
       }
-      setSaveStatus('pending_debounce');
     },
     [documentData?.mainEntryPath]
   );
@@ -790,8 +788,10 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
   );
 
   const activeFileRemoteCursors = useMemo(() => {
-    return Array.from(remoteCursors.values()).filter((c) => (c.file || 'main.tex') === activeFile);
-  }, [remoteCursors, activeFile]);
+    const currentPath = activeFile || documentData?.mainEntryPath || 'main.tex';
+    const mainPath = documentData?.mainEntryPath || 'main.tex';
+    return Array.from(remoteCursors.values()).filter((c) => (c.file || mainPath) === currentPath);
+  }, [remoteCursors, activeFile, documentData?.mainEntryPath]);
 
   const effectiveSaveStatus: SaveStatus = !isConnected || !isOnline ? 'offline' : saveStatus;
 

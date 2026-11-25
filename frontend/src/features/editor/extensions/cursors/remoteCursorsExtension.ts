@@ -109,10 +109,12 @@ export function buildCursorDecorations(cursors: RemoteCursor[], doc: Text): Deco
     if (
       cursor.selectionStart !== undefined &&
       cursor.selectionEnd !== undefined &&
-      cursor.selectionStart < cursor.selectionEnd
+      cursor.selectionStart !== cursor.selectionEnd
     ) {
-      const clampedStart = Math.max(0, Math.min(cursor.selectionStart, doc.length));
-      const clampedEnd = Math.max(0, Math.min(cursor.selectionEnd, doc.length));
+      const rawStart = Math.min(cursor.selectionStart, cursor.selectionEnd);
+      const rawEnd = Math.max(cursor.selectionStart, cursor.selectionEnd);
+      const clampedStart = Math.max(0, Math.min(rawStart, doc.length));
+      const clampedEnd = Math.max(0, Math.min(rawEnd, doc.length));
 
       if (clampedStart < clampedEnd) {
         items.push({
@@ -141,7 +143,8 @@ export function buildCursorDecorations(cursors: RemoteCursor[], doc: Text): Deco
 
   items.sort((a, b) => {
     if (a.from !== b.from) return a.from - b.from;
-    return a.deco.startSide - b.deco.startSide;
+    if (a.deco.startSide !== b.deco.startSide) return a.deco.startSide - b.deco.startSide;
+    return a.to - b.to;
   });
 
   for (const item of items) {

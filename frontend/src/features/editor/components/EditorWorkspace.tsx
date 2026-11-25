@@ -24,6 +24,9 @@ export function EditorWorkspace() {
     documentData,
     userId,
     userName,
+    collabVersion,
+    incomingCollabUpdates,
+    handlePushCollabUpdates,
     handleDocContentChange,
     collaborators,
     activeFileRemoteCursors,
@@ -253,8 +256,11 @@ export function EditorWorkspace() {
                     key={`${activeFile}-${userId}`}
                     content={currentEditorContent}
                     version={documentData.version}
+                    collabVersion={collabVersion}
                     currentUserId={userId}
                     activeFile={activeFile}
+                    onPushCollabUpdates={handlePushCollabUpdates}
+                    incomingCollabUpdates={incomingCollabUpdates}
                     onDocContentChange={handleDocContentChange}
                     saveStatus={isMainFile ? saveStatus : 'synced'}
                     lastSavedAt={lastSavedAt}

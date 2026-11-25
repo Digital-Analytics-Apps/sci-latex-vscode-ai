@@ -1,4 +1,5 @@
 import { autocompletion, closeBrackets } from '@codemirror/autocomplete';
+import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from '@codemirror/collab';
 import {
   bracketMatching,
   codeFolding,
@@ -11,7 +12,7 @@ import {
 import { stex } from '@codemirror/legacy-modes/mode/stex';
 import { Diagnostic, forceLinting, linter, lintGutter } from '@codemirror/lint';
 import { highlightSelectionMatches, search } from '@codemirror/search';
-import { EditorState, Transaction } from '@codemirror/state';
+import { ChangeSet, EditorState, Transaction } from '@codemirror/state';
 import {
   crosshairCursor,
   dropCursor,
@@ -26,6 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 // Extensões Modulares e Serviços
+import { collabPushPlugin, collabSyncFacet } from '../extensions/collab/collabExtension';
 import {
   commentsField,
   setActiveCommentEffect,
@@ -75,7 +77,13 @@ import { editorStateCache } from '../services/editorStateCache';
 import Box from '@mui/material/Box';
 import { DEFAULT_SETTINGS, EditorSettings } from '../../../types/settings';
 import { checkGrammarAndSpelling } from '../services/languagetool.service';
-import { DeltaOperation, RemoteCursor, ReviewComment, SaveStatus } from '../types/collab.types';
+import {
+  CollabUpdateJSON,
+  DeltaOperation,
+  RemoteCursor,
+  ReviewComment,
+  SaveStatus,
+} from '../types/collab.types';
 import { EditorCommentDialog, SelectionPopupData } from './EditorCommentDialog';
 import { EditorStatusBar } from './EditorStatusBar';
 
@@ -114,6 +122,14 @@ export interface CodeMirrorEditorProps {
   onCursorMove: (position: number, selectionStart?: number, selectionEnd?: number) => void;
   currentUserId?: string;
   activeFile?: string;
+  collabVersion?: number;
+  onPushCollabUpdates?: (file: string, version: number, updates: CollabUpdateJSON[]) => void;
+  incomingCollabUpdates?: {
+    file: string;
+    version: number;
+    updates: CollabUpdateJSON[];
+    timestamp: number;
+  } | null;
   onDocContentChange?: (content: string) => void;
   onHistoryChange?: (status: HistoryStatus) => void;
   onRegisterActions?: (actions: { undo: () => boolean; redo: () => boolean } | null) => void;
@@ -150,6 +166,9 @@ export function CodeMirrorEditor({
   onCursorMove,
   currentUserId,
   activeFile = '',
+  collabVersion = 0,
+  onPushCollabUpdates,
+  incomingCollabUpdates,
   onDocContentChange,
   onHistoryChange,
   onRegisterActions,
@@ -159,6 +178,7 @@ export function CodeMirrorEditor({
 }: CodeMirrorEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const isRemoteChangeRef = useRef<boolean>(false);
   const bibContentRef = useRef<string>(bibContent);
   bibContentRef.current = bibContent;
   const compileErrorRef = useRef<string | null>(compileError);
@@ -171,6 +191,8 @@ export function CodeMirrorEditor({
   currentUserIdRef.current = currentUserId;
   const activeFileRef = useRef<string>(activeFile);
   activeFileRef.current = activeFile;
+  const onPushCollabUpdatesRef = useRef(onPushCollabUpdates);
+  onPushCollabUpdatesRef.current = onPushCollabUpdates;
   const onDocContentChangeRef = useRef(onDocContentChange);
   onDocContentChangeRef.current = onDocContentChange;
   const onHistoryChangeRef = useRef(onHistoryChange);
@@ -181,6 +203,25 @@ export function CodeMirrorEditor({
   settingsRef.current = settings;
   const onApplyLocalDeltaRef = useRef(onApplyLocalDelta);
   onApplyLocalDeltaRef.current = onApplyLocalDelta;
+
+  const isPushingRef = useRef<boolean>(false);
+
+  const tryPush = () => {
+    if (!viewRef.current) return;
+    if (isPushingRef.current) return;
+    const updates = sendableUpdates(viewRef.current.state);
+    if (!updates.length) return;
+
+    isPushingRef.current = true;
+    const ver = getSyncedVersion(viewRef.current.state);
+    const jsonUpdates: CollabUpdateJSON[] = updates.map((u) => ({
+      clientID: currentUserIdRef.current || 'anon',
+      changes: u.changes.toJSON(),
+    }));
+
+    onPushCollabUpdatesRef.current?.(activeFileRef.current, ver, jsonUpdates);
+    isPushingRef.current = false;
+  };
 
   const [selectionPopup, setSelectionPopup] = useState<SelectionPopupData | null>(null);
   const [isInlineBoxOpen, setIsInlineBoxOpen] = useState<boolean>(false);
@@ -382,6 +423,17 @@ export function CodeMirrorEditor({
         getEditorConfigExtension(settings.fontSize, settings.lineHeight, settings.nonBlinkingCursor)
       ),
       readOnlyCompart.of(EditorState.readOnly.of(Boolean(readOnly))),
+      collab({
+        startVersion: collabVersion || 0,
+        clientID: currentUserId || 'anon',
+      }),
+      collabSyncFacet.of({
+        onPush: (file, ver, updates) => onPushCollabUpdatesRef.current?.(file, ver, updates),
+        isRemoteChange: () => isRemoteChangeRef.current,
+        getClientId: () => currentUserIdRef.current || 'anon',
+        getActiveFile: () => activeFileRef.current,
+      }),
+      collabPushPlugin,
       EditorView.domEventHandlers({
         click(event) {
           const target = event.target as HTMLElement | null;
@@ -397,7 +449,7 @@ export function CodeMirrorEditor({
       EditorView.updateListener.of((update) => {
         const isRemote = update.transactions.some((tr) => tr.annotation(Transaction.remote));
 
-        if (update.selectionSet && !isRemote) {
+        if (update.selectionSet && !isRemoteChangeRef.current && !isRemote) {
           const main = update.state.selection.main;
           const start = Math.min(main.anchor, main.head);
           const end = Math.max(main.anchor, main.head);
@@ -416,32 +468,11 @@ export function CodeMirrorEditor({
           onHistoryChangeRef.current?.(getHistoryStatus(update.state));
         }
 
-        if (update.docChanged) {
+        if (update.docChanged && !isRemoteChangeRef.current && !isRemote) {
           updateLinePositions(update.view);
           onDocContentChangeRef.current?.(update.state.doc.toString());
-
-          // Padrão Overleaf: se a transação veio de outro autor via WebSocket (remote), não envia de volta
-          if (!isRemote) {
-            update.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
-              const insertedText = inserted.toString();
-              const deletedLength = toA - fromA;
-
-              if (deletedLength > 0) {
-                onApplyLocalDeltaRef.current?.({
-                  type: 'delete',
-                  position: fromA,
-                  length: deletedLength,
-                });
-              }
-
-              if (insertedText.length > 0) {
-                onApplyLocalDeltaRef.current?.({
-                  type: 'insert',
-                  position: fromA,
-                  text: insertedText,
-                });
-              }
-            });
+          if (onPushCollabUpdatesRef.current) {
+            tryPush();
           }
         }
       }),
@@ -666,6 +697,27 @@ export function CodeMirrorEditor({
       }
     }
   }, [activeCommentId]);
+
+  // Injeção de atualizações colaborativas remotas via OT oficial do CodeMirror
+  useEffect(() => {
+    if (!incomingCollabUpdates || !viewRef.current) return;
+    if (incomingCollabUpdates.file !== activeFile) return;
+
+    try {
+      isRemoteChangeRef.current = true;
+      const parsedUpdates = incomingCollabUpdates.updates.map((u) => ({
+        changes: ChangeSet.fromJSON(u.changes),
+        clientID: u.clientID,
+      }));
+
+      viewRef.current.dispatch(receiveUpdates(viewRef.current.state, parsedUpdates));
+      updateLinePositions(viewRef.current);
+    } catch {
+      // Ignora erro transitório de rebase
+    } finally {
+      isRemoteChangeRef.current = false;
+    }
+  }, [incomingCollabUpdates?.timestamp]);
 
   // Reconciliação canônica com algoritmo diff de prefixo/sufixo comum (preserva cursor e ergonomia)
   const reconcileContent = useCallback(

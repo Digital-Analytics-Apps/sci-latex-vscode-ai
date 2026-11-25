@@ -54,6 +54,7 @@ Fica estabelecida a arquitetura canônica e unificada do editor colaborativo, es
 | **Pilar 4: Fencing Token Atômico (Ciclo Completo)**| `VALIDADO` | Aquisição e Checkpoint registrados atomicamente no PostgreSQL contra TOCTOU. |
 | **Pilar 5: Debounce Híbrido Multi-Critério** | `VALIDADO` | Checkpoint: 3s inativo, 15s teto contínuo, 50 ops ou encerramento/SIGTERM. |
 | **Pilar 6: Resiliência do Cliente, Local Outbox & Reconciliação Canônica** | `VALIDADO` | IndexedDB Outbox FIFO, Despacho Síncrono Direto sem batching React e Reconciliação Prefixo/Sufixo. |
+| **Pilar 7: Gestão Polimórfica de Ativos, Ações da Árvore & Visualizadores de Mídia** | `APROVADO` | Ações contextuais de arquivo (menu 3 pontinhos, download individual via Blob, modal de exclusão acessível) e workspace polimórfico (CodeMirror para texto, visualizadores dedicados para PNG/JPG e PDF). |
 
 ---
 
@@ -124,6 +125,22 @@ A gravação física no PostgreSQL ocorre através de uma transação atômica (
   * O cliente calcula o prefixo e sufixo idênticos entre o texto local e o canônico recebido do servidor.
   * Apenas o intervalo divergente é substituído de forma atômica no CodeMirror (`Transaction.remote.of(true)`), **preservando estritamente a posição do cursor do usuário**, sem causar *flicker*, sem saltos de tela e sem exigir refresh (`F5`).
 * **Circuit Breaker de 10 Minutos:** O editor trava novas edições dinamicamente via `EditorState.readOnly.of(true)` caso fique offline por mais de 10 minutos ininterruptos, evitando árvores de rebase excessivamente divergentes.
+
+#### Pilar 7: Gestão Polimórfica de Ativos, Ações da Árvore de Arquivos e Visualizadores de Mídia (`APROVADO`)
+* **Taxonomia Polimórfica e Resolução Defensiva de Tipos:**
+  * O ecossistema LaTeX combina arquivos textuais (`.tex`, `.bib`, `.sty`, `.cls`) com ativos binários multimídia (`.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`) e documentos referenciados (`.pdf`).
+  * A determinação do tipo do arquivo (`ProjectFileType`) opera com inferência defensiva por extensão no frontend e backend, eliminando a dependência de rótulos estáticos genéricos como `'binary'` ou `'other'`.
+* **Menu de Contexto de Ações Desacoplado (`MoreVertical`):**
+  * Eliminação de ícones diretos e estáticos de exclusão na árvore de arquivos.
+  * Introdução de menu ancorado de três pontinhos por item, disponibilizando:
+    1. **Download Individual:** Extração direta e segura via stream de blob autenticado (`GET /documents/:documentId/files/:fileId/raw` ou conteúdo local de `main.tex`).
+    2. **Snippet LaTeX:** Cópia rápida de comandos `\begin{figure}...\includegraphics{...}` para ativos de imagem.
+    3. **Exclusão com Confirmação Assíncrona:** Abertura de modal `MuiDialog` estilizado no design system, eliminando o diálogo síncrono e invasivo `window.confirm()`.
+* **Workspace Polimórfico de Visualização:**
+  * O painel central do editor (`EditorWorkspace`) deixa de ser exclusivamente textual (`CodeMirrorEditor`) e passa a chavear componentes conforme o tipo da aba ativa:
+    - **Arquivos de Texto:** `CodeMirrorEditor` com colaboração OT em tempo real.
+    - **Imagens (`.png`, `.jpg`, `.svg`):** `EditorImageViewer` dedicado com renderização direta do MinIO, zoom interativo, metadados (resolução, bytes) e atalho para copiar snippet LaTeX.
+    - **Documentos PDF (`.pdf`):** `EditorPdfDocumentViewer` com leitor embutido para consulta paralela de referências ou diagramas em PDF durante a escrita do artigo científico.
 
 ---
 
