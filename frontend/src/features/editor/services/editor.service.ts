@@ -23,6 +23,9 @@ export type FlushDocumentResponse = DocumentSnapshot | null;
 
 export type CompileLatexRequest = {
   documentId: string;
+  engine?: 'pdflatex' | 'xelatex' | 'lualatex';
+  draftMode?: boolean;
+  stopOnError?: boolean;
   signal?: AbortSignal;
 };
 
@@ -34,7 +37,11 @@ export type FetchFileContentRequest = {
   signal?: AbortSignal;
 };
 
-export type FetchFileContentResponse = string;
+export type FetchFileContentResponse = {
+  content: string;
+  version: number;
+  epoch?: string;
+};
 
 export type UpdateFileContentRequest = {
   documentId: string;
@@ -77,6 +84,16 @@ export type DeleteProjectFileRequest = {
 
 export type DeleteProjectFileResponse = void;
 
+export type IssueWsTicketRequest = {
+  documentId: string;
+  signal?: AbortSignal;
+};
+
+export type IssueWsTicketResponse = {
+  ticket: string;
+  expiresInSeconds: number;
+};
+
 export interface EditorServiceType {
   fetchDocumentHistory(request: FetchDocumentHistoryRequest): Promise<FetchDocumentHistoryResponse>;
   flushDocument(request: FlushDocumentRequest): Promise<FlushDocumentResponse>;
@@ -87,6 +104,7 @@ export interface EditorServiceType {
   createProjectFile(request: CreateProjectFileRequest): Promise<CreateProjectFileResponse>;
   uploadProjectFile(request: UploadProjectFileRequest): Promise<UploadProjectFileResponse>;
   deleteProjectFile(request: DeleteProjectFileRequest): Promise<DeleteProjectFileResponse>;
+  issueWsTicket(request: IssueWsTicketRequest): Promise<IssueWsTicketResponse>;
 }
 
 export const EditorService: EditorServiceType = {
@@ -124,11 +142,17 @@ export const EditorService: EditorServiceType = {
   },
 
   async compileLatex(request: CompileLatexRequest): Promise<CompileLatexResponse> {
-    const { documentId, signal } = request;
+    const {
+      documentId,
+      engine = 'pdflatex',
+      draftMode = false,
+      stopOnError = false,
+      signal,
+    } = request;
     try {
       const response = await httpClient.post<Blob>(
         `/documents/${documentId}/compile`,
-        {},
+        { engine, draftMode, stopOnError },
         { responseType: 'blob', signal }
       );
       return URL.createObjectURL(response.data);
@@ -157,11 +181,16 @@ export const EditorService: EditorServiceType = {
   async fetchFileContent(request: FetchFileContentRequest): Promise<FetchFileContentResponse> {
     const { documentId, fileId, signal } = request;
     try {
-      const response = await httpClient.get<{ content?: string }>(
-        `/documents/${documentId}/files/${fileId}/content`,
-        { signal }
-      );
-      return response.data.content || '';
+      const response = await httpClient.get<{
+        content?: string;
+        version?: number;
+        epoch?: string;
+      }>(`/documents/${documentId}/files/${fileId}/content`, { signal });
+      return {
+        content: response.data.content || '',
+        version: response.data.version ?? 0,
+        epoch: response.data.epoch,
+      };
     } catch (error) {
       if (axios.isCancel(error)) throw error;
       throw new Error(getErrorMessage(error, 'Falha ao carregar conteúdo do arquivo'), {
@@ -288,6 +317,23 @@ export const EditorService: EditorServiceType = {
     } catch (error) {
       if (axios.isCancel(error)) throw error;
       throw new Error(getErrorMessage(error, 'Falha ao deletar arquivo'), { cause: error });
+    }
+  },
+
+  async issueWsTicket(request: IssueWsTicketRequest): Promise<IssueWsTicketResponse> {
+    const { documentId, signal } = request;
+    try {
+      const response = await httpClient.post<IssueWsTicketResponse>(
+        `/documents/${documentId}/ws-ticket`,
+        {},
+        { signal }
+      );
+      return response.data;
+    } catch (error) {
+      if (axios.isCancel(error)) throw error;
+      throw new Error(getErrorMessage(error, 'Falha ao obter ticket de sessão colaborativa'), {
+        cause: error,
+      });
     }
   },
 };

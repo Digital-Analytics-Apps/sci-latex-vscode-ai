@@ -1,35 +1,20 @@
 import { autocompletion, closeBrackets } from '@codemirror/autocomplete';
-import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from '@codemirror/collab';
-import {
-  bracketMatching,
-  codeFolding,
-  defaultHighlightStyle,
-  foldGutter,
-  indentOnInput,
-  StreamLanguage,
-  syntaxHighlighting,
-} from '@codemirror/language';
-import { stex } from '@codemirror/legacy-modes/mode/stex';
+import { getSyncedVersion, receiveUpdates, sendableUpdates, Update } from '@codemirror/collab';
+import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { Diagnostic, forceLinting, linter, lintGutter } from '@codemirror/lint';
-import { highlightSelectionMatches, search } from '@codemirror/search';
-import { ChangeSet, EditorState, Transaction } from '@codemirror/state';
-import {
-  crosshairCursor,
-  dropCursor,
-  EditorView,
-  highlightActiveLine,
-  highlightActiveLineGutter,
-  lineNumbers,
-  placeholder,
-  rectangularSelection,
-  scrollPastEnd,
-} from '@codemirror/view';
+import { openSearchPanel } from '@codemirror/search';
+import { ChangeSet, EditorState, Extension, Text, Transaction } from '@codemirror/state';
+import { EditorView, ViewUpdate } from '@codemirror/view';
+import Box from '@mui/material/Box';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-
-// Extensões Modulares e Serviços
-import { collabPushPlugin, collabSyncFacet } from '../extensions/collab/collabExtension';
+import { DEFAULT_SETTINGS, EditorSettings } from '../../../types/settings';
 import {
-  commentsField,
+  ackCollabPushEffect,
+  rebaseUnconfirmedOverContent,
+  syncedDocField,
+  syncedUpdatesAppliedEffect,
+} from '../extensions/collab/collabExtension';
+import {
   setActiveCommentEffect,
   setCommentsEffect,
 } from '../extensions/comments/commentsExtension';
@@ -41,25 +26,18 @@ import {
   getSpellcheckExtension,
   grammarLinterCompart,
   linterCompart,
+  phrasesCompart,
   readOnlyCompart,
   spellcheckCompart,
   themeCompart,
   wordWrapCompart,
 } from '../extensions/config/editorCompartments';
+import { createEditorExtensions } from '../extensions/config/createEditorExtensions';
+import { lowPriorityKeymap } from '../extensions/config/editorKeymaps';
+import { getEditorPhrasesExtension } from '../extensions/config/editorPhrases';
+import { setRemoteCursorsEffect } from '../extensions/cursors/remoteCursorsExtension';
 import {
-  highPriorityKeymap,
-  lowPriorityKeymap,
-  standardKeymap,
-} from '../extensions/config/editorKeymaps';
-import { editorPortuguesePhrasesExtension } from '../extensions/config/editorPhrases';
-import {
-  remoteCursorsField,
-  setRemoteCursorsEffect,
-} from '../extensions/cursors/remoteCursorsExtension';
-import {
-  createHistoryExtension,
   getHistoryStatus,
-  historyField,
   type HistoryStatus,
   triggerRedo,
   triggerUndo,
@@ -68,35 +46,38 @@ import {
   createBibHoverTooltip,
   createLatexCompletionSource,
 } from '../extensions/latex/latexAutocomplete';
-import { latexFoldService } from '../extensions/latex/latexFolding';
 import { createLatexLinterSource } from '../extensions/latex/latexLinter';
-import { codeMirrorDarkTheme, codeMirrorLightTheme } from '../extensions/theme/editorThemes';
-import { editorStateCache } from '../services/editorStateCache';
-
-// Utilitários e Componentes Menores Reutilizáveis
-import Box from '@mui/material/Box';
-import { DEFAULT_SETTINGS, EditorSettings } from '../../../types/settings';
-import { checkGrammarAndSpelling } from '../services/languagetool.service';
 import {
-  CollabUpdateJSON,
-  DeltaOperation,
-  RemoteCursor,
-  ReviewComment,
-  SaveStatus,
-} from '../types/collab.types';
+  codeMirrorDarkSyntaxHighlighting,
+  codeMirrorDarkTheme,
+  codeMirrorLightTheme,
+} from '../extensions/theme/editorThemes';
+import {
+  EditorLineLayoutInfo,
+  useCommentLayoutPositions,
+} from '../hooks/useCommentLayoutPositions';
+import { checkGrammarAndSpelling, prepareLatexForLint } from '../services/languagetool.service';
+import { CollabUpdateJSON, RemoteCursor, ReviewComment, SaveStatus } from '../types/collab.types';
 import { EditorCommentDialog, SelectionPopupData } from './EditorCommentDialog';
 import { EditorStatusBar } from './EditorStatusBar';
 
-export interface EditorLineLayoutInfo {
-  commentLineTops: Record<string, { lineNumber: number; top: number }>;
-  scrollTop: number;
-  scrollHeight: number;
-  clientHeight: number;
+export type { EditorLineLayoutInfo };
+
+export interface CollabUpdatesBatch {
+  file: string;
+  fromVersion: number;
+  version: number;
+  epoch: string;
+  updates: CollabUpdateJSON[];
+}
+
+export interface ResyncFileOptions {
+  clearAll?: boolean;
+  preserveUnconfirmed?: boolean;
 }
 
 export interface CodeMirrorEditorProps {
   content: string;
-  version: number;
   saveStatus: SaveStatus;
   lastSavedAt: string | null;
   remoteCursors: RemoteCursor[];
@@ -109,42 +90,47 @@ export interface CodeMirrorEditorProps {
   settings?: EditorSettings;
   comments?: ReviewComment[];
   activeCommentId?: string | null;
-  pendingCommentSelection?: {
-    from: number;
-    to: number;
-    selectedText: string;
-  } | null;
   onLinePositionsChange?: (info: EditorLineLayoutInfo) => void;
   externalScrollTop?: number;
   onSelectComment?: (commentId: string | null) => void;
   onRequestAddComment?: (from: number, to: number, selectedText: string, content?: string) => void;
-  onApplyLocalDelta: (delta: Omit<DeltaOperation, 'userId' | 'userName' | 'timestamp'>) => void;
   onCursorMove: (position: number, selectionStart?: number, selectionEnd?: number) => void;
-  currentUserId?: string;
   activeFile?: string;
   collabVersion?: number;
-  onPushCollabUpdates?: (file: string, version: number, updates: CollabUpdateJSON[]) => void;
-  incomingCollabUpdates?: {
-    file: string;
-    version: number;
-    updates: CollabUpdateJSON[];
-    timestamp: number;
-  } | null;
+  collabEpoch?: string;
+  isConnected?: boolean;
+  onPushCollabUpdates?: (
+    file: string,
+    version: number,
+    updates: CollabUpdateJSON[],
+    epoch?: string
+  ) => boolean;
+  onPullUpdates?: (file: string, version: number, epoch?: string) => boolean;
+  onRequestReconcile?: (file?: string) => void;
   onDocContentChange?: (content: string) => void;
   onHistoryChange?: (status: HistoryStatus) => void;
-  onRegisterActions?: (actions: { undo: () => boolean; redo: () => boolean } | null) => void;
-  onRegisterRemoteDeltaListener?: (
-    listener: ((op: DeltaOperation, file: string) => void) | null
+  onRegisterActions?: (
+    actions: {
+      undo: () => boolean;
+      redo: () => boolean;
+      openSearch: () => boolean;
+      insertSnippet: (snippet: string) => boolean;
+      getSyncedVersions: () => Record<string, number>;
+    } | null
   ) => void;
-  onRegisterReconcileListener?: (
-    listener: ((file: string, content: string) => void) | null
+  onRegisterCollabUpdatesListener?: (
+    listener: ((batch: CollabUpdatesBatch) => void) | null
   ) => void;
+  onRegisterResyncListener?: (
+    listener:
+      ((file: string, content: string, version: number, options?: ResyncFileOptions) => void) | null
+  ) => void;
+  onBackgroundFileContentChange?: (file: string, content: string) => void;
   readOnly?: boolean;
 }
 
 export function CodeMirrorEditor({
   content,
-  version: _version = 1,
   saveStatus,
   lastSavedAt,
   remoteCursors,
@@ -157,354 +143,327 @@ export function CodeMirrorEditor({
   settings = DEFAULT_SETTINGS,
   comments = [],
   activeCommentId = null,
-  pendingCommentSelection: _pendingCommentSelection = null,
   onLinePositionsChange,
   externalScrollTop,
   onSelectComment,
   onRequestAddComment,
-  onApplyLocalDelta,
   onCursorMove,
-  currentUserId,
   activeFile = '',
   collabVersion = 0,
+  collabEpoch,
+  isConnected = false,
   onPushCollabUpdates,
-  incomingCollabUpdates,
+  onPullUpdates,
+  onRequestReconcile,
   onDocContentChange,
   onHistoryChange,
   onRegisterActions,
-  onRegisterRemoteDeltaListener,
-  onRegisterReconcileListener,
+  onRegisterCollabUpdatesListener,
+  onRegisterResyncListener,
+  onBackgroundFileContentChange,
   readOnly = false,
 }: CodeMirrorEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
-  const isRemoteChangeRef = useRef<boolean>(false);
+  const fileStatesRef = useRef<Map<string, EditorState>>(new Map());
+  const unconfirmedStashRef = useRef<
+    Map<string, { oldSyncedDoc: Text; pending: readonly Update[] }>
+  >(new Map());
+  const prevActiveFileRef = useRef<string>(activeFile);
+
   const bibContentRef = useRef<string>(bibContent);
   bibContentRef.current = bibContent;
   const compileErrorRef = useRef<string | null>(compileError);
   compileErrorRef.current = compileError;
   const onSelectCommentRef = useRef(onSelectComment);
   onSelectCommentRef.current = onSelectComment;
-  const onLinePositionsChangeRef = useRef(onLinePositionsChange);
-  onLinePositionsChangeRef.current = onLinePositionsChange;
-  const currentUserIdRef = useRef<string | undefined>(currentUserId);
-  currentUserIdRef.current = currentUserId;
   const activeFileRef = useRef<string>(activeFile);
   activeFileRef.current = activeFile;
+  const collabEpochRef = useRef<string | undefined>(collabEpoch);
+  collabEpochRef.current = collabEpoch;
+  const isConnectedRef = useRef<boolean>(isConnected);
+  isConnectedRef.current = isConnected;
   const onPushCollabUpdatesRef = useRef(onPushCollabUpdates);
   onPushCollabUpdatesRef.current = onPushCollabUpdates;
+  const onPullUpdatesRef = useRef(onPullUpdates);
+  onPullUpdatesRef.current = onPullUpdates;
+  const onRequestReconcileRef = useRef(onRequestReconcile);
+  onRequestReconcileRef.current = onRequestReconcile;
   const onDocContentChangeRef = useRef(onDocContentChange);
   onDocContentChangeRef.current = onDocContentChange;
+  const onBackgroundFileContentChangeRef = useRef(onBackgroundFileContentChange);
+  onBackgroundFileContentChangeRef.current = onBackgroundFileContentChange;
   const onHistoryChangeRef = useRef(onHistoryChange);
   onHistoryChangeRef.current = onHistoryChange;
   const onRegisterActionsRef = useRef(onRegisterActions);
   onRegisterActionsRef.current = onRegisterActions;
+  const onCursorMoveRef = useRef(onCursorMove);
+  onCursorMoveRef.current = onCursorMove;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const onApplyLocalDeltaRef = useRef(onApplyLocalDelta);
-  onApplyLocalDeltaRef.current = onApplyLocalDelta;
-
-  const isPushingRef = useRef<boolean>(false);
-
-  const tryPush = () => {
-    if (!viewRef.current) return;
-    if (isPushingRef.current) return;
-    const updates = sendableUpdates(viewRef.current.state);
-    if (!updates.length) return;
-
-    isPushingRef.current = true;
-    const ver = getSyncedVersion(viewRef.current.state);
-    const jsonUpdates: CollabUpdateJSON[] = updates.map((u) => ({
-      clientID: currentUserIdRef.current || 'anon',
-      changes: u.changes.toJSON(),
-    }));
-
-    onPushCollabUpdatesRef.current?.(activeFileRef.current, ver, jsonUpdates);
-    isPushingRef.current = false;
-  };
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const commentsRef = useRef(comments);
+  commentsRef.current = comments;
+  const remoteCursorsRef = useRef(remoteCursors);
+  remoteCursorsRef.current = remoteCursors;
 
   const [selectionPopup, setSelectionPopup] = useState<SelectionPopupData | null>(null);
   const [isInlineBoxOpen, setIsInlineBoxOpen] = useState<boolean>(false);
   const [inlineCommentInput, setInlineCommentInput] = useState<string>('');
+  const [grammarError, setGrammarError] = useState<string | null>(null);
   const isInlineBoxOpenRef = useRef(isInlineBoxOpen);
   isInlineBoxOpenRef.current = isInlineBoxOpen;
 
-  const commentsRef = useRef(comments);
-  commentsRef.current = comments;
   const isMouseDownRef = useRef(false);
   const isProgrammaticSelectionRef = useRef(false);
   const lastScrolledCommentIdRef = useRef<string | null>(null);
-  const lastSentLayoutRef = useRef<{ scrollTop: number; topsKey: string }>({
-    scrollTop: -1,
-    topsKey: '',
-  });
+  const docChangeNotifyTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null);
+  const grammarAbortRef = useRef<AbortController | null>(null);
+  const lastGrammarResultRef = useRef<{ cacheKey: string; diagnostics: Diagnostic[] } | null>(null);
+
+  const { scheduleUpdate: updateLinePositions, scheduleScrollUpdate } = useCommentLayoutPositions(
+    viewRef,
+    comments,
+    onLinePositionsChange
+  );
+  const updateLinePositionsRef = useRef(updateLinePositions);
+  updateLinePositionsRef.current = updateLinePositions;
 
   const latexCompletionSource = useMemo(
     () => createLatexCompletionSource(() => bibContentRef.current),
     []
   );
   const bibHoverTooltip = useMemo(() => createBibHoverTooltip(() => bibContentRef.current), []);
-  const latexLinterSource = useMemo(
-    () => createLatexLinterSource(() => compileErrorRef.current),
-    []
+  const latexLinterSource = useMemo(() => {
+    const baseLinter = createLatexLinterSource(() => compileErrorRef.current);
+    return (view: EditorView) => {
+      const currentFile = activeFileRef.current;
+      if (currentFile && !currentFile.endsWith('.tex')) return [];
+      return baseLinter(view);
+    };
+  }, []);
+
+  const grammarLinterSource = useCallback(
+    async (view: EditorView): Promise<Diagnostic[]> => {
+      const currentSettings = settingsRef.current;
+      if (!currentSettings.spellcheck || !isConnectedRef.current || readOnlyRef.current) {
+        grammarAbortRef.current?.abort();
+        setGrammarError(null);
+        return [];
+      }
+      const currentFile = activeFileRef.current;
+      if (currentFile && !currentFile.endsWith('.tex')) {
+        grammarAbortRef.current?.abort();
+        setGrammarError(null);
+        return [];
+      }
+      const text = view.state.doc.toString();
+      if (!text.trim()) {
+        grammarAbortRef.current?.abort();
+        lastGrammarResultRef.current = null;
+        setGrammarError(null);
+        return [];
+      }
+
+      const spellLang = currentSettings.spellcheckLanguage || 'pt-BR';
+      const maskedText = prepareLatexForLint(text);
+      if (!maskedText.trim()) {
+        lastGrammarResultRef.current = null;
+        setGrammarError(null);
+        return [];
+      }
+
+      const cacheKey = `${currentFile}\0${spellLang}\0${maskedText}`;
+      if (lastGrammarResultRef.current?.cacheKey === cacheKey) {
+        return lastGrammarResultRef.current.diagnostics;
+      }
+
+      grammarAbortRef.current?.abort();
+      const controller = new AbortController();
+      grammarAbortRef.current = controller;
+
+      try {
+        const matches = await checkGrammarAndSpelling(text, spellLang, {
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted) {
+          return lastGrammarResultRef.current?.diagnostics ?? [];
+        }
+
+        setGrammarError(null);
+        const docLength = view.state.doc.length;
+
+        const diagnostics = matches.map((match): Diagnostic => {
+          const from = Math.min(match.offset, docLength);
+          const to = Math.min(match.offset + match.length, docLength);
+          const isSpelling = match.rule?.issueType === 'misspelling';
+          const severity: 'error' | 'warning' = isSpelling ? 'error' : 'warning';
+
+          return {
+            from,
+            to,
+            severity,
+            message: match.message,
+            actions: match.replacements.slice(0, 3).map((rep) => ({
+              name: `Substituir por "${rep.value}"`,
+              apply(targetView, actionFrom, actionTo) {
+                targetView.dispatch({
+                  changes: { from: actionFrom, to: actionTo, insert: rep.value },
+                });
+              },
+            })),
+          };
+        });
+
+        lastGrammarResultRef.current = { cacheKey, diagnostics };
+        return diagnostics;
+      } catch (err: unknown) {
+        if (controller.signal.aborted) {
+          return lastGrammarResultRef.current?.diagnostics ?? [];
+        }
+        const message =
+          err instanceof Error ? err.message : 'Falha ao consultar o serviço LanguageTool';
+        console.error('[LanguageTool] Falha na verificação gramatical:', err);
+        setGrammarError(message);
+        return [];
+      } finally {
+        if (grammarAbortRef.current === controller) {
+          grammarAbortRef.current = null;
+        }
+      }
+    },
+    [setGrammarError]
   );
 
-  const grammarLinterSource = async (view: EditorView): Promise<Diagnostic[]> => {
-    const currentSettings = settingsRef.current;
-    if (!currentSettings.spellcheck) return [];
-    const text = view.state.doc.toString();
-    if (!text.trim()) return [];
+  const handleViewUpdate = useCallback(
+    (update: ViewUpdate) => {
+      const isRemote = update.transactions.some((tr) => tr.annotation(Transaction.remote));
 
-    try {
-      const matches = await checkGrammarAndSpelling(
-        text,
-        currentSettings.spellcheckLanguage || 'pt-BR'
-      );
-      const docLength = view.state.doc.length;
+      if (update.selectionSet && !isRemote) {
+        const main = update.state.selection.main;
+        const start = Math.min(main.anchor, main.head);
+        const end = Math.max(main.anchor, main.head);
+        onCursorMoveRef.current(
+          main.head,
+          start !== end ? start : undefined,
+          start !== end ? end : undefined
+        );
 
-      return matches.map((match): Diagnostic => {
-        const from = Math.min(match.offset, docLength);
-        const to = Math.min(match.offset + match.length, docLength);
-        const isSpelling = match.rule?.issueType === 'misspelling';
-        const severity: 'error' | 'warning' = isSpelling ? 'error' : 'warning';
-
-        return {
-          from,
-          to,
-          severity,
-          message: match.message,
-          actions: match.replacements.slice(0, 3).map((rep) => ({
-            name: `Substituir por "${rep.value}"`,
-            apply(targetView, actionFrom, actionTo) {
-              targetView.dispatch({
-                changes: { from: actionFrom, to: actionTo, insert: rep.value },
-              });
-            },
-          })),
-        };
-      });
-    } catch {
-      return [];
-    }
-  };
-
-  const linePositionsDebounceRef = useRef<number | null>(null);
-
-  const updateLinePositions = (_view?: EditorView) => {
-    if (!onLinePositionsChangeRef.current) return;
-    const currentComments = commentsRef.current;
-    if (!currentComments || currentComments.length === 0) return;
-
-    if (linePositionsDebounceRef.current !== null) {
-      clearTimeout(linePositionsDebounceRef.current);
-    }
-
-    linePositionsDebounceRef.current = window.setTimeout(() => {
-      linePositionsDebounceRef.current = null;
-      if (!viewRef.current) return;
-      const currentView = viewRef.current;
-      const currentCommentsInner = commentsRef.current;
-      if (!currentCommentsInner || currentCommentsInner.length === 0) return;
-
-      const tops: Record<string, { lineNumber: number; top: number }> = {};
-      const scroller = currentView.scrollDOM;
-      const scrollerRect = scroller.getBoundingClientRect();
-      const doc = currentView.state.doc;
-
-      for (const comment of currentCommentsInner) {
-        const clampedPos = Math.max(0, Math.min(comment.from, doc.length));
-        const line = doc.lineAt(clampedPos);
-        const coords = currentView.coordsAtPos(line.from);
-        if (coords) {
-          const relativeTop = coords.top - scrollerRect.top + scroller.scrollTop;
-          tops[comment.id] = {
-            lineNumber: line.number,
-            top: Math.max(0, relativeTop),
-          };
+        if (start === end && !isInlineBoxOpenRef.current) {
+          setSelectionPopup(null);
         }
       }
 
-      const topsKey = Object.entries(tops)
-        .map(([id, val]) => `${id}:${val.lineNumber}:${Math.round(val.top)}`)
-        .sort()
-        .join('|');
-
-      if (
-        Math.abs(scroller.scrollTop - lastSentLayoutRef.current.scrollTop) > 2 ||
-        topsKey !== lastSentLayoutRef.current.topsKey
-      ) {
-        lastSentLayoutRef.current = { scrollTop: scroller.scrollTop, topsKey };
-        onLinePositionsChangeRef.current?.({
-          commentLineTops: tops,
-          scrollTop: scroller.scrollTop,
-          scrollHeight: scroller.scrollHeight,
-          clientHeight: scroller.clientHeight,
-        });
+      if (update.docChanged || update.selectionSet) {
+        onHistoryChangeRef.current?.(getHistoryStatus(update.state));
       }
-    }, 150);
-  };
 
-  // Inicializa o CodeMirror 6 na montagem com todas as extensões e superpoderes nativos
+      if (update.docChanged) {
+        grammarAbortRef.current?.abort();
+        updateLinePositionsRef.current();
+        if (onDocContentChangeRef.current) {
+          if (docChangeNotifyTimerRef.current !== null) {
+            window.clearTimeout(docChangeNotifyTimerRef.current);
+          }
+          docChangeNotifyTimerRef.current = window.setTimeout(() => {
+            docChangeNotifyTimerRef.current = null;
+            if (viewRef.current) {
+              onDocContentChangeRef.current?.(viewRef.current.state.doc.toString());
+            }
+          }, 250);
+        }
+      }
+    },
+    [setSelectionPopup]
+  );
+
+  const buildExtensionsForFile = useCallback(
+    (startVersion: number): Extension[] =>
+      createEditorExtensions({
+        startVersion,
+        theme: themeRef.current,
+        settings: settingsRef.current,
+        readOnly: readOnlyRef.current,
+        collabSyncConfig: {
+          onPush: (file, ver, updates, epoch) =>
+            onPushCollabUpdatesRef.current?.(file, ver, updates, epoch) ?? false,
+          isConnected: () => isConnectedRef.current,
+          getActiveFile: () => activeFileRef.current,
+          getCollabEpoch: () => collabEpochRef.current,
+        },
+        latexCompletionSource,
+        bibHoverTooltip,
+        latexLinterSource,
+        grammarLinterSource,
+        onCommentMarkClick: (commentId) => onSelectCommentRef.current?.(commentId),
+        onUpdate: handleViewUpdate,
+      }),
+    [
+      bibHoverTooltip,
+      grammarLinterSource,
+      handleViewUpdate,
+      latexCompletionSource,
+      latexLinterSource,
+    ]
+  );
+
+  // Montagem única do EditorView por documento (não desmonta ao trocar de aba)
   useEffect(() => {
     if (!containerRef.current) return;
 
-    const extensions = [
-      lineNumbers(),
-      highlightActiveLineGutter(),
-      highlightActiveLine(),
-      wordWrapCompart.of(settings.wordWrap ? EditorView.lineWrapping : []),
+    const initialExtensions = buildExtensionsForFile(collabVersion || 0);
+    const initialState = EditorState.create({
+      doc: content,
+      extensions: initialExtensions,
+    });
 
-      // Ergonomia de Visualização Nativa
-      scrollPastEnd(),
-      placeholder('Digite seu documento ou comando LaTeX aqui (ex: \\documentclass{article})...'),
-      editorPortuguesePhrasesExtension,
-
-      // Code Folding e Multi-Seleção
-      latexFoldService,
-      foldGutter(),
-      codeFolding(),
-      EditorState.allowMultipleSelections.of(true),
-      rectangularSelection(),
-      crosshairCursor(),
-      dropCursor(),
-      highlightSelectionMatches(),
-
-      // Pareamento e Fechamento Automático de Chaves
-      bracketMatching(),
-      autoCloseBracketsCompart.of(settings.autoCloseBrackets ? closeBrackets() : []),
-      indentOnInput(),
-
-      // Busca e Histórico
-      createHistoryExtension({ minDepth: 300 }),
-      search({ top: true }),
-
-      // Diagnósticos e Linter
-      linterCompart.of(
-        settings.codeCheck
-          ? [lintGutter(), linter(latexLinterSource), lowPriorityKeymap]
-          : settings.spellcheck
-            ? [lintGutter(), lowPriorityKeymap]
-            : []
-      ),
-      grammarLinterCompart.of(
-        settings.spellcheck ? [linter(grammarLinterSource, { delay: 800 })] : []
-      ),
-
-      // Tooltips e Atalhos de Teclado Hierárquicos com Prec
-      bibHoverTooltip,
-      highPriorityKeymap,
-      standardKeymap,
-
-      // Sintaxe LaTeX com suporte a comentários (%) para toggleComment
-      StreamLanguage.define({
-        ...stex,
-        languageData: {
-          commentTokens: { line: '%' },
-          closeBrackets: { brackets: ['(', '[', '{', "'", '"', '`', '$'] },
-        },
-      }),
-      syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-
-      autocompleteCompart.of(
-        settings.autoComplete
-          ? autocompletion({
-              override: [latexCompletionSource],
-              defaultKeymap: true,
-            })
-          : []
-      ),
-      remoteCursorsField,
-      commentsField,
-      themeCompart.of(theme === 'light' ? codeMirrorLightTheme : codeMirrorDarkTheme),
-      spellcheckCompart.of(
-        getSpellcheckExtension(settings.spellcheck, settings.spellcheckLanguage)
-      ),
-      editorConfigCompart.of(
-        getEditorConfigExtension(settings.fontSize, settings.lineHeight, settings.nonBlinkingCursor)
-      ),
-      readOnlyCompart.of(EditorState.readOnly.of(Boolean(readOnly))),
-      collab({
-        startVersion: collabVersion || 0,
-        clientID: currentUserId || 'anon',
-      }),
-      collabSyncFacet.of({
-        onPush: (file, ver, updates) => onPushCollabUpdatesRef.current?.(file, ver, updates),
-        isRemoteChange: () => isRemoteChangeRef.current,
-        getClientId: () => currentUserIdRef.current || 'anon',
-        getActiveFile: () => activeFileRef.current,
-      }),
-      collabPushPlugin,
-      EditorView.domEventHandlers({
-        click(event) {
-          const target = event.target as HTMLElement | null;
-          const mark = target?.closest('.cm-comment-mark') as HTMLElement | null;
-          if (mark) {
-            const commentId = mark.getAttribute('data-comment-id');
-            if (commentId && onSelectCommentRef.current) {
-              onSelectCommentRef.current(commentId);
-            }
-          }
-        },
-      }),
-      EditorView.updateListener.of((update) => {
-        const isRemote = update.transactions.some((tr) => tr.annotation(Transaction.remote));
-
-        if (update.selectionSet && !isRemoteChangeRef.current && !isRemote) {
-          const main = update.state.selection.main;
-          const start = Math.min(main.anchor, main.head);
-          const end = Math.max(main.anchor, main.head);
-          onCursorMove(
-            main.head,
-            start !== end ? start : undefined,
-            start !== end ? end : undefined
-          );
-
-          if (start === end && !isInlineBoxOpenRef.current) {
-            setSelectionPopup(null);
-          }
-        }
-
-        if (update.docChanged || update.selectionSet) {
-          onHistoryChangeRef.current?.(getHistoryStatus(update.state));
-        }
-
-        if (update.docChanged && !isRemoteChangeRef.current && !isRemote) {
-          updateLinePositions(update.view);
-          onDocContentChangeRef.current?.(update.state.doc.toString());
-          if (onPushCollabUpdatesRef.current) {
-            tryPush();
-          }
-        }
-      }),
-    ];
-
-    let startState: EditorState;
-    const cached = activeFile ? editorStateCache.getFileState(activeFile) : undefined;
-    if (cached && typeof cached.doc === 'string' && cached.doc === content) {
-      try {
-        startState = EditorState.fromJSON(cached, { extensions }, { history: historyField });
-      } catch {
-        startState = EditorState.create({ doc: content, extensions });
-      }
-    } else {
-      startState = EditorState.create({ doc: content, extensions });
+    if (activeFile) {
+      fileStatesRef.current.set(activeFile, initialState);
+      prevActiveFileRef.current = activeFile;
     }
 
     const view = new EditorView({
-      state: startState,
+      state: initialState,
       parent: containerRef.current,
     });
 
     viewRef.current = view;
-    if (onHistoryChangeRef.current) {
-      onHistoryChangeRef.current(getHistoryStatus(view.state));
-    }
-    if (onRegisterActionsRef.current) {
-      onRegisterActionsRef.current({
-        undo: () => (viewRef.current ? triggerUndo(viewRef.current) : false),
-        redo: () => (viewRef.current ? triggerRedo(viewRef.current) : false),
-      });
-    }
+    onHistoryChangeRef.current?.(getHistoryStatus(view.state));
+    onRegisterActionsRef.current?.({
+      undo: () => (viewRef.current ? triggerUndo(viewRef.current) : false),
+      redo: () => (viewRef.current ? triggerRedo(viewRef.current) : false),
+      openSearch: () => {
+        const currentView = viewRef.current;
+        if (!currentView) return false;
+        currentView.focus();
+        return openSearchPanel(currentView);
+      },
+      insertSnippet: (snippet: string) => {
+        const currentView = viewRef.current;
+        if (!currentView) return false;
+        const docText = currentView.state.doc.toString();
+        const endDocIdx = docText.indexOf('\\end{document}');
+        const pos = endDocIdx !== -1 ? endDocIdx : currentView.state.doc.length;
+        currentView.dispatch({
+          changes: { from: pos, insert: `\n${snippet}\n` },
+        });
+        return true;
+      },
+      getSyncedVersions: () => {
+        const versions: Record<string, number> = {};
+        if (viewRef.current && activeFileRef.current) {
+          fileStatesRef.current.set(activeFileRef.current, viewRef.current.state);
+        }
+        for (const [filePath, fileState] of fileStatesRef.current.entries()) {
+          versions[filePath] = getSyncedVersion(fileState);
+        }
+        return versions;
+      },
+    });
 
     const handleMouseDown = () => {
       isMouseDownRef.current = true;
@@ -517,7 +476,7 @@ export function CodeMirrorEditor({
       if (!isMouseDownRef.current) return;
       isMouseDownRef.current = false;
 
-      setTimeout(() => {
+      window.setTimeout(() => {
         const currentView = viewRef.current;
         if (!currentView || isProgrammaticSelectionRef.current) return;
 
@@ -555,88 +514,190 @@ export function CodeMirrorEditor({
     };
 
     const dom = view.dom;
+    const scroller = view.scrollDOM;
     dom.addEventListener('mousedown', handleMouseDown);
     window.addEventListener('mouseup', handleMouseUp);
+    scroller.addEventListener('scroll', scheduleScrollUpdate, { passive: true });
 
+    const statesMap = fileStatesRef.current;
+    const stashMap = unconfirmedStashRef.current;
     return () => {
-      if (linePositionsDebounceRef.current !== null) {
-        clearTimeout(linePositionsDebounceRef.current);
+      grammarAbortRef.current?.abort();
+      if (docChangeNotifyTimerRef.current !== null) {
+        window.clearTimeout(docChangeNotifyTimerRef.current);
       }
       onRegisterActionsRef.current?.(null);
-      if (viewRef.current && activeFileRef.current) {
-        editorStateCache.saveFileState(activeFileRef.current, viewRef.current.state);
-      }
       dom.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('mouseup', handleMouseUp);
+      scroller.removeEventListener('scroll', scheduleScrollUpdate);
+      statesMap.clear();
+      stashMap.clear();
       view.destroy();
       viewRef.current = null;
     };
-    // Inicialização do EditorView intencionalmente restrita à montagem do componente.
-    // Reconfigurações dinâmicas de tema, configurações e permissões são tratadas em efeitos dedicados.
+    // EditorView montado uma única vez por documento; trocas de aba usam view.setState()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Reconfigura o tema do CodeMirror dinamicamente quando a prop `theme` mudar
+  const syncDynamicCompartments = useCallback((view: EditorView) => {
+    view.dispatch({
+      effects: [
+        themeCompart.reconfigure(
+          themeRef.current === 'light'
+            ? [codeMirrorLightTheme, syntaxHighlighting(defaultHighlightStyle, { fallback: true })]
+            : [codeMirrorDarkTheme, codeMirrorDarkSyntaxHighlighting]
+        ),
+        readOnlyCompart.reconfigure(EditorState.readOnly.of(Boolean(readOnlyRef.current))),
+        setCommentsEffect.of(commentsRef.current),
+        setRemoteCursorsEffect.of(remoteCursorsRef.current),
+      ],
+    });
+  }, []);
+
+  const applyStashedUnconfirmed = useCallback(
+    (view: EditorView, fileKey: string, baseContent: string) => {
+      const stashed = unconfirmedStashRef.current.get(fileKey);
+      if (!stashed) return;
+      unconfirmedStashRef.current.delete(fileKey);
+      const rebased = rebaseUnconfirmedOverContent(
+        stashed.oldSyncedDoc,
+        stashed.pending,
+        baseContent
+      );
+      if (rebased && !rebased.empty) {
+        view.dispatch({ changes: rebased });
+        fileStatesRef.current.set(fileKey, view.state);
+      }
+    },
+    []
+  );
+
+  // Troca de abas sem desmontar o EditorView: preserva collabField, unconfirmed e historyField
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeFile) return;
+    if (prevActiveFileRef.current === activeFile) return;
+
+    if (prevActiveFileRef.current) {
+      fileStatesRef.current.set(prevActiveFileRef.current, view.state);
+    }
+
+    let nextState = fileStatesRef.current.get(activeFile);
+    if (!nextState) {
+      nextState = EditorState.create({
+        doc: content,
+        extensions: buildExtensionsForFile(collabVersion || 0),
+      });
+      fileStatesRef.current.set(activeFile, nextState);
+    }
+
+    prevActiveFileRef.current = activeFile;
+    view.setState(nextState);
+    syncDynamicCompartments(view);
+    applyStashedUnconfirmed(view, activeFile, nextState.doc.toString());
+    onHistoryChangeRef.current?.(getHistoryStatus(view.state));
+    updateLinePositionsRef.current();
+  }, [
+    activeFile,
+    applyStashedUnconfirmed,
+    buildExtensionsForFile,
+    collabVersion,
+    content,
+    syncDynamicCompartments,
+  ]);
+
+  // Se uma aba secundária estava carregando conteúdo assíncrono na 1ª abertura e ainda não tinha edições
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeFile) return;
+    const currentState = view.state;
+    const syncedVer = getSyncedVersion(currentState);
+    if (
+      syncedVer === 0 &&
+      currentState.doc.length === 0 &&
+      content.length > 0 &&
+      sendableUpdates(currentState).length === 0
+    ) {
+      const hydrated = EditorState.create({
+        doc: content,
+        extensions: buildExtensionsForFile(collabVersion || 0),
+      });
+      fileStatesRef.current.set(activeFile, hydrated);
+      view.setState(hydrated);
+      syncDynamicCompartments(view);
+      applyStashedUnconfirmed(view, activeFile, content);
+      onHistoryChangeRef.current?.(getHistoryStatus(view.state));
+    }
+  }, [
+    activeFile,
+    applyStashedUnconfirmed,
+    buildExtensionsForFile,
+    collabVersion,
+    content,
+    syncDynamicCompartments,
+  ]);
+
+  // Ao reconectar (isConnected volta a true), drena eventuais unconfirmed pendentes
+  useEffect(() => {
+    const view = viewRef.current;
+    if (isConnected && view) {
+      view.dispatch({ effects: ackCollabPushEffect.of(undefined) });
+    }
+  }, [isConnected]);
+
+  // Reconfigura tema dinamicamente
   useEffect(() => {
     if (viewRef.current) {
       viewRef.current.dispatch({
         effects: themeCompart.reconfigure(
-          theme === 'light' ? codeMirrorLightTheme : codeMirrorDarkTheme
+          theme === 'light'
+            ? [codeMirrorLightTheme, syntaxHighlighting(defaultHighlightStyle, { fallback: true })]
+            : [codeMirrorDarkTheme, codeMirrorDarkSyntaxHighlighting]
         ),
       });
     }
   }, [theme]);
 
-  // Reconfigura dinamicamente todas as extensões baseadas nas configurações do usuário
+  // Reconfigura extensões de preferências
   useEffect(() => {
-    if (viewRef.current && settings) {
-      viewRef.current.dispatch({
-        effects: [
-          wordWrapCompart.reconfigure(settings.wordWrap ? EditorView.lineWrapping : []),
-          autoCloseBracketsCompart.reconfigure(settings.autoCloseBrackets ? closeBrackets() : []),
-          autocompleteCompart.reconfigure(
-            settings.autoComplete
-              ? autocompletion({
-                  override: [latexCompletionSource],
-                  defaultKeymap: true,
-                })
+    if (!viewRef.current || !settings) return;
+    viewRef.current.dispatch({
+      effects: [
+        wordWrapCompart.reconfigure(settings.wordWrap ? EditorView.lineWrapping : []),
+        autoCloseBracketsCompart.reconfigure(settings.autoCloseBrackets ? closeBrackets() : []),
+        autocompleteCompart.reconfigure(
+          settings.autoComplete
+            ? autocompletion({
+                override: [latexCompletionSource],
+                defaultKeymap: true,
+              })
+            : []
+        ),
+        linterCompart.reconfigure(
+          settings.codeCheck
+            ? [lintGutter(), linter(latexLinterSource), lowPriorityKeymap]
+            : settings.spellcheck
+              ? [lintGutter(), lowPriorityKeymap]
               : []
-          ),
-          linterCompart.reconfigure(
-            settings.codeCheck
-              ? [lintGutter(), linter(latexLinterSource), lowPriorityKeymap]
-              : settings.spellcheck
-                ? [lintGutter(), lowPriorityKeymap]
-                : []
-          ),
-          grammarLinterCompart.reconfigure(
-            settings.spellcheck ? [linter(grammarLinterSource, { delay: 800 })] : []
-          ),
-          spellcheckCompart.reconfigure(
-            getSpellcheckExtension(settings.spellcheck, settings.spellcheckLanguage)
-          ),
-          editorConfigCompart.reconfigure(
-            getEditorConfigExtension(
-              settings.fontSize,
-              settings.lineHeight,
-              settings.nonBlinkingCursor
-            )
-          ),
-        ],
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    settings?.wordWrap,
-    settings?.autoCloseBrackets,
-    settings?.autoComplete,
-    settings?.codeCheck,
-    settings?.spellcheck,
-    settings?.spellcheckLanguage,
-    settings?.fontSize,
-    settings?.lineHeight,
-    settings?.nonBlinkingCursor,
-  ]);
+        ),
+        grammarLinterCompart.reconfigure(
+          settings.spellcheck ? [linter(grammarLinterSource, { delay: 2500 })] : []
+        ),
+        spellcheckCompart.reconfigure(
+          getSpellcheckExtension(settings.spellcheck, settings.spellcheckLanguage)
+        ),
+        editorConfigCompart.reconfigure(
+          getEditorConfigExtension(
+            settings.fontSize,
+            settings.lineHeight,
+            settings.nonBlinkingCursor
+          )
+        ),
+        phrasesCompart.reconfigure(getEditorPhrasesExtension(settings.uiLanguage)),
+      ],
+    });
+  }, [settings, latexCompletionSource, latexLinterSource, grammarLinterSource]);
+
   useEffect(() => {
     if (!viewRef.current) return;
     viewRef.current.dispatch({
@@ -644,7 +705,6 @@ export function CodeMirrorEditor({
     });
   }, [readOnly]);
 
-  // Atualiza cursores remotos
   useEffect(() => {
     if (viewRef.current) {
       viewRef.current.dispatch({
@@ -653,167 +713,188 @@ export function CodeMirrorEditor({
     }
   }, [remoteCursors]);
 
-  // Força atualização dos diagnósticos de lint quando houver erro de compilação
   useEffect(() => {
     if (viewRef.current) {
       forceLinting(viewRef.current);
     }
   }, [compileError]);
 
-  // Sincroniza comentários de revisão no CodeMirror
   useEffect(() => {
     if (viewRef.current) {
       viewRef.current.dispatch({
         effects: setCommentsEffect.of(comments),
       });
+      updateLinePositionsRef.current();
     }
   }, [comments]);
 
-  // Atualiza comentário ativo e rola até ele se selecionado
   useEffect(() => {
-    if (viewRef.current) {
-      viewRef.current.dispatch({
-        effects: setActiveCommentEffect.of(activeCommentId || null),
-      });
-      if (activeCommentId && activeCommentId !== lastScrolledCommentIdRef.current) {
-        lastScrolledCommentIdRef.current = activeCommentId;
-        const currentComments = commentsRef.current;
-        const comm = currentComments.find((c) => c.id === activeCommentId);
-        if (comm) {
-          const doc = viewRef.current.state.doc;
-          const from = Math.max(0, Math.min(comm.from, doc.length));
-          const to = Math.max(from, Math.min(comm.to, doc.length));
-          isProgrammaticSelectionRef.current = true;
-          viewRef.current.dispatch({
-            selection: { anchor: from, head: to },
-            effects: EditorView.scrollIntoView(from, { y: 'center' }),
-          });
-          setTimeout(() => {
-            isProgrammaticSelectionRef.current = false;
-          }, 100);
-        }
-      } else if (!activeCommentId) {
-        lastScrolledCommentIdRef.current = null;
+    if (!viewRef.current) return;
+    viewRef.current.dispatch({
+      effects: setActiveCommentEffect.of(activeCommentId || null),
+    });
+    if (activeCommentId && activeCommentId !== lastScrolledCommentIdRef.current) {
+      lastScrolledCommentIdRef.current = activeCommentId;
+      const comm = commentsRef.current.find((c) => c.id === activeCommentId);
+      if (comm) {
+        const doc = viewRef.current.state.doc;
+        const from = Math.max(0, Math.min(comm.from, doc.length));
+        const to = Math.max(from, Math.min(comm.to, doc.length));
+        isProgrammaticSelectionRef.current = true;
+        viewRef.current.dispatch({
+          selection: { anchor: from, head: to },
+          effects: EditorView.scrollIntoView(from, { y: 'center' }),
+        });
+        window.setTimeout(() => {
+          isProgrammaticSelectionRef.current = false;
+        }, 100);
       }
+    } else if (!activeCommentId) {
+      lastScrolledCommentIdRef.current = null;
     }
   }, [activeCommentId]);
 
-  // Injeção de atualizações colaborativas remotas via OT oficial do CodeMirror
-  useEffect(() => {
-    if (!incomingCollabUpdates || !viewRef.current) return;
-    if (incomingCollabUpdates.file !== activeFile) return;
+  // Receptor imperativo de updates OT (zero perda por batching React + Gap Recovery)
+  const applyCollabUpdatesBatch = useCallback((batch: CollabUpdatesBatch) => {
+    const view = viewRef.current;
+    if (!view) return;
+
+    if (collabEpochRef.current && batch.epoch && batch.epoch !== collabEpochRef.current) {
+      onRequestReconcileRef.current?.(batch.file);
+      return;
+    }
+
+    const isActive = batch.file === activeFileRef.current;
+    const targetState = isActive ? view.state : fileStatesRef.current.get(batch.file);
+    if (!targetState) return;
+
+    const syncedVer = getSyncedVersion(targetState);
+
+    // Gap detectado: solicita os updates faltantes desde syncedVer em vez de falhar
+    if (batch.fromVersion > syncedVer) {
+      onPullUpdatesRef.current?.(batch.file, syncedVer, batch.epoch);
+      return;
+    }
+
+    const sliceOffset = Math.max(0, syncedVer - batch.fromVersion);
+    const effectiveUpdates = batch.updates.slice(sliceOffset);
+
+    if (effectiveUpdates.length === 0) {
+      if (isActive) {
+        view.dispatch({ effects: ackCollabPushEffect.of(undefined) });
+      }
+      return;
+    }
 
     try {
-      isRemoteChangeRef.current = true;
-      const parsedUpdates = incomingCollabUpdates.updates.map((u) => ({
+      const parsedUpdates = effectiveUpdates.map((u) => ({
         changes: ChangeSet.fromJSON(u.changes),
         clientID: u.clientID,
       }));
+      const tr = receiveUpdates(targetState, parsedUpdates);
 
-      viewRef.current.dispatch(receiveUpdates(viewRef.current.state, parsedUpdates));
-      updateLinePositions(viewRef.current);
-    } catch {
-      // Ignora erro transitório de rebase
-    } finally {
-      isRemoteChangeRef.current = false;
-    }
-  }, [incomingCollabUpdates?.timestamp]);
-
-  // Reconciliação canônica com algoritmo diff de prefixo/sufixo comum (preserva cursor e ergonomia)
-  const reconcileContent = useCallback(
-    (targetFile: string, newContent: string) => {
-      if (targetFile !== activeFile || !viewRef.current) return;
-      const currentDoc = viewRef.current.state.doc.toString();
-      if (currentDoc === newContent) return;
-
-      let start = 0;
-      while (
-        start < currentDoc.length &&
-        start < newContent.length &&
-        currentDoc[start] === newContent[start]
-      ) {
-        start++;
-      }
-
-      let oldEnd = currentDoc.length;
-      let newEnd = newContent.length;
-      while (
-        oldEnd > start &&
-        newEnd > start &&
-        currentDoc[oldEnd - 1] === newContent[newEnd - 1]
-      ) {
-        oldEnd--;
-        newEnd--;
-      }
-
-      const replacement = newContent.slice(start, newEnd);
-      const sel = viewRef.current.state.selection.main;
-
-      viewRef.current.dispatch({
-        changes: { from: start, to: oldEnd, insert: replacement },
-        annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
-      });
-
-      try {
-        const mappedAnchor = Math.max(0, Math.min(sel.anchor, viewRef.current.state.doc.length));
-        const mappedHead = Math.max(0, Math.min(sel.head, viewRef.current.state.doc.length));
-        viewRef.current.dispatch({
-          selection: { anchor: mappedAnchor, head: mappedHead },
+      if (isActive) {
+        const ackTr = tr.state.update({
+          effects: [
+            ackCollabPushEffect.of(undefined),
+            syncedUpdatesAppliedEffect.of(parsedUpdates),
+          ],
         });
-      } catch {
-        // Seleção mantida graciosamente
-      }
-      updateLinePositions(viewRef.current);
-    },
-    [activeFile]
-  );
-
-  // Aplicação direta e síncrona de deltas remotos de outros autores (Padrão Overleaf com Transaction.remote)
-  const applyRemoteDelta = useCallback(
-    (op: DeltaOperation, targetFile: string) => {
-      if (targetFile !== activeFile || !viewRef.current) return;
-
-      try {
-        const doc = viewRef.current.state.doc;
-        const pos = Math.max(0, Math.min(op.position, doc.length));
-
-        if (op.type === 'insert' && op.text) {
-          viewRef.current.dispatch({
-            changes: { from: pos, insert: op.text },
-            annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
-          });
-          updateLinePositions(viewRef.current);
-        } else if (op.type === 'delete' && op.length) {
-          const to = Math.min(pos + op.length, doc.length);
-          viewRef.current.dispatch({
-            changes: { from: pos, to },
-            annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
-          });
-          updateLinePositions(viewRef.current);
+        view.dispatch([tr, ackTr]);
+        fileStatesRef.current.set(batch.file, view.state);
+        updateLinePositionsRef.current();
+      } else {
+        const bgSyncedTr = tr.state.update({
+          effects: syncedUpdatesAppliedEffect.of(parsedUpdates),
+        });
+        fileStatesRef.current.set(batch.file, bgSyncedTr.state);
+        if (batch.file.endsWith('.bib')) {
+          onBackgroundFileContentChangeRef.current?.(batch.file, bgSyncedTr.state.doc.toString());
         }
-      } catch (err) {
-        console.warn('[Collab Remote Delta] Falha ao aplicar delta remoto no editor:', err);
+      }
+    } catch (err) {
+      console.warn('[Collab Receive] Falha ao aplicar lote; tentando PULL_UPDATES:', err);
+      onPullUpdatesRef.current?.(batch.file, syncedVer, collabEpochRef.current || batch.epoch);
+    }
+  }, []);
+
+  // Resync canônico limpo (SNAPSHOT_RESTORED / RESYNC_REQUIRED / mudança de collabEpoch)
+  const resyncFileState = useCallback(
+    (targetFile: string, newContent: string, newVersion: number, options?: ResyncFileOptions) => {
+      const clearAll = options?.clearAll ?? false;
+      const preserveUnconfirmed = options?.preserveUnconfirmed ?? true;
+      const view = viewRef.current;
+
+      if (view && activeFileRef.current) {
+        fileStatesRef.current.set(activeFileRef.current, view.state);
+      }
+
+      if (clearAll) {
+        if (preserveUnconfirmed) {
+          for (const [fileKey, oldState] of fileStatesRef.current.entries()) {
+            const pending = sendableUpdates(oldState);
+            if (pending.length > 0) {
+              unconfirmedStashRef.current.set(fileKey, {
+                oldSyncedDoc: oldState.field(syncedDocField),
+                pending,
+              });
+            }
+          }
+        } else {
+          unconfirmedStashRef.current.clear();
+        }
+        fileStatesRef.current.clear();
+      } else {
+        const oldState = fileStatesRef.current.get(targetFile);
+        if (preserveUnconfirmed && oldState) {
+          const pending = sendableUpdates(oldState);
+          if (pending.length > 0) {
+            unconfirmedStashRef.current.set(targetFile, {
+              oldSyncedDoc: oldState.field(syncedDocField),
+              pending,
+            });
+          }
+        } else if (!preserveUnconfirmed) {
+          unconfirmedStashRef.current.delete(targetFile);
+        }
+        fileStatesRef.current.delete(targetFile);
+      }
+
+      if (!view) return;
+
+      // Só substitui a view ativa quando targetFile corresponde à aba realmente ativa
+      if (targetFile === activeFileRef.current) {
+        const freshState = EditorState.create({
+          doc: newContent,
+          extensions: buildExtensionsForFile(newVersion),
+        });
+        fileStatesRef.current.set(targetFile, freshState);
+        view.setState(freshState);
+        syncDynamicCompartments(view);
+        if (preserveUnconfirmed) {
+          applyStashedUnconfirmed(view, targetFile, newContent);
+        }
+        onHistoryChangeRef.current?.(getHistoryStatus(view.state));
+        updateLinePositionsRef.current();
       }
     },
-    [activeFile]
+    [applyStashedUnconfirmed, buildExtensionsForFile, syncDynamicCompartments]
   );
 
-  // Registra os listeners diretos no contexto pai (elimina perdas de delta por batching de estado do React)
   useEffect(() => {
-    onRegisterRemoteDeltaListener?.(applyRemoteDelta);
+    onRegisterCollabUpdatesListener?.(applyCollabUpdatesBatch);
     return () => {
-      onRegisterRemoteDeltaListener?.(null);
+      onRegisterCollabUpdatesListener?.(null);
     };
-  }, [applyRemoteDelta, onRegisterRemoteDeltaListener]);
+  }, [applyCollabUpdatesBatch, onRegisterCollabUpdatesListener]);
 
   useEffect(() => {
-    onRegisterReconcileListener?.(reconcileContent);
+    onRegisterResyncListener?.(resyncFileState);
     return () => {
-      onRegisterReconcileListener?.(null);
+      onRegisterResyncListener?.(null);
     };
-  }, [reconcileContent, onRegisterReconcileListener]);
+  }, [resyncFileState, onRegisterResyncListener]);
 
-  // Sincronização externa de scroll
   useEffect(() => {
     if (externalScrollTop !== undefined && viewRef.current) {
       const scroller = viewRef.current.scrollDOM;
@@ -838,6 +919,8 @@ export function CodeMirrorEditor({
         saveStatus={saveStatus}
         lastSavedAt={lastSavedAt}
         activeEditor={activeEditor}
+        uiLanguage={settings.uiLanguage}
+        grammarError={grammarError}
       />
 
       <Box

@@ -12,7 +12,12 @@ vi.mock('../../infra/minio', async (importOriginal) => {
   };
 });
 import { ChangeSet } from '@codemirror/state';
-import { DocumentsService } from './documents.service';
+import {
+  CollabEpochMismatchError,
+  CollabOwnershipLostError,
+  CollabVersionOutOfSyncError,
+  DocumentsService,
+} from './documents.service';
 import { CheckpointFlushData, IDocumentsRepository } from './documents.repository';
 import {
   Document,
@@ -209,6 +214,14 @@ class InMemoryDocumentsRepository implements IDocumentsRepository {
     return f ? { ...f } : null;
   }
 
+  async findProjectFileByIdAndDocument(
+    documentId: string,
+    fileId: string
+  ): Promise<ProjectFile | null> {
+    const f = this.files.find((x) => x.id === fileId && x.documentId === documentId);
+    return f ? { ...f } : null;
+  }
+
   async saveProjectFile(file: ProjectFile): Promise<ProjectFile> {
     this.files.push(file);
     return file;
@@ -221,8 +234,38 @@ class InMemoryDocumentsRepository implements IDocumentsRepository {
     return f;
   }
 
+  async updateProjectFileContentForDocument(
+    documentId: string,
+    fileId: string,
+    content: string
+  ): Promise<ProjectFile | null> {
+    const f = this.files.find((x) => x.id === fileId && x.documentId === documentId);
+    if (!f) return null;
+    f.content = content;
+    return { ...f };
+  }
+
   async deleteProjectFile(fileId: string): Promise<void> {
     this.files = this.files.filter((f) => f.id !== fileId);
+  }
+
+  async deleteProjectFileForDocument(documentId: string, fileId: string): Promise<boolean> {
+    const prev = this.files.length;
+    this.files = this.files.filter((f) => !(f.id === fileId && f.documentId === documentId));
+    return this.files.length !== prev;
+  }
+
+  async getProjectAccess(
+    projectId: string,
+    _userId: string
+  ): Promise<{
+    exists: boolean;
+    coordinatorId: string | null;
+    managerId: string | null;
+    memberRole: string | null;
+  }> {
+    const exists = this.docs.has(projectId);
+    return { exists, coordinatorId: null, managerId: null, memberRole: exists ? 'AUTHOR' : null };
   }
 
   async listComments(projectId: string): Promise<ReviewComment[]> {
@@ -542,5 +585,256 @@ describe('DocumentsService - Motor Colaborativo com @codemirror/collab', () => {
       false
     );
     assert.ok(filesAfterRollback.some((f) => f.path === 'sections/intro.tex'));
+  });
+
+  test('Mutex por documento: pushUpdates concorrentes em arquivo secundário não perdem operações', async () => {
+    await service.createProjectTextFile('doc-test-1', 'refs.bib', '@article{a}');
+    const initialLen = '@article{a}'.length;
+    const c1 = ChangeSet.of([{ from: initialLen, insert: '\n@book{b}' }], initialLen);
+    const c2 = ChangeSet.of([{ from: 0, insert: '% header\n' }], initialLen);
+
+    await Promise.all([
+      service.pushUpdates(
+        'doc-test-1',
+        'refs.bib',
+        0,
+        [{ clientID: 'tab-1', changes: c1.toJSON() }],
+        'u1',
+        'Alice'
+      ),
+      service.pushUpdates(
+        'doc-test-1',
+        'refs.bib',
+        0,
+        [{ clientID: 'tab-2', changes: c2.toJSON() }],
+        'u2',
+        'Bob'
+      ),
+    ]);
+
+    const activeFile = await service.getActiveFileContent('doc-test-1', 'refs.bib');
+    assert.equal(activeFile.version, 2);
+    assert.equal(activeFile.content, '% header\n@article{a}\n@book{b}');
+  });
+
+  test('deve rejeitar pushUpdates com collabEpoch expirado ou clientVersion fora da janela', async () => {
+    try {
+      await service.pushUpdates(
+        'doc-test-1',
+        'main.tex',
+        0,
+        [
+          {
+            clientID: 'tab-1',
+            changes: ChangeSet.of([{ from: 0, insert: 'X' }], initialDocContent.length).toJSON(),
+          },
+        ],
+        'u1',
+        'Alice',
+        undefined,
+        'epoch-antigo-invalido'
+      );
+      assert.fail('Deveria lançar CollabEpochMismatchError');
+    } catch (err) {
+      assert.ok(err instanceof CollabEpochMismatchError);
+    }
+
+    try {
+      await service.pushUpdates(
+        'doc-test-1',
+        'main.tex',
+        99,
+        [
+          {
+            clientID: 'tab-1',
+            changes: ChangeSet.of([{ from: 0, insert: 'X' }], initialDocContent.length).toJSON(),
+          },
+        ],
+        'u1',
+        'Alice'
+      );
+      assert.fail('Deveria lançar CollabVersionOutOfSyncError');
+    } catch (err) {
+      assert.ok(err instanceof CollabVersionOutOfSyncError);
+    }
+  });
+
+  test('deve preservar persistedVersion e pendingOps quando saveCheckpoint falhar por erro transitório', async () => {
+    const change = ChangeSet.of([{ from: 11, insert: '!' }], initialDocContent.length);
+    await service.pushUpdates(
+      'doc-test-1',
+      'main.tex',
+      0,
+      [{ clientID: 'u1', changes: change.toJSON() }],
+      'u1',
+      'Alice'
+    );
+
+    const originalSaveCheckpoint = repo.saveCheckpoint.bind(repo);
+    repo.saveCheckpoint = async () => {
+      throw new Error('ECONNRESET database timeout');
+    };
+
+    try {
+      await service.flushCheckpoint('doc-test-1');
+      assert.fail('Deveria propagar erro transitório');
+    } catch (err) {
+      assert.match((err as Error).message, /ECONNRESET/);
+    }
+
+    // Versão persistida e pendingOps devem permanecer intactos para retry
+    const docBeforeRetry = await service.getDocument('doc-test-1');
+    assert.equal(docBeforeRetry.version, 1);
+    assert.equal(service.getMemoryStats().totalPendingOps, 1);
+
+    repo.saveCheckpoint = originalSaveCheckpoint;
+    const snap = await service.flushCheckpoint('doc-test-1');
+    assert.ok(snap);
+    assert.equal(snap?.version, 2);
+    assert.equal(service.getMemoryStats().totalPendingOps, 0);
+  });
+
+  test('IDOR: updateProjectFileContent com documentId divergente deve falhar', async () => {
+    const created = await service.createProjectTextFile('doc-test-1', 'notes.tex', 'abc');
+    try {
+      await service.updateProjectFileContent(created.id, 'hacked', 'outro-doc');
+      assert.fail('Deveria rejeitar atualização em outro documento');
+    } catch (err) {
+      assert.match((err as Error).message, /não encontrado/);
+    }
+  });
+
+  test('deve ajustar posições de comentários também em arquivos secundários', async () => {
+    await service.createProjectTextFile('doc-test-1', 'intro.tex', 'Hello World');
+    service.addComment('doc-test-1', {
+      id: 'comm-sec',
+      documentId: 'doc-test-1',
+      file: 'intro.tex',
+      from: 6,
+      to: 11,
+      selectedText: 'World',
+      userId: 'rev-1',
+      userName: 'Revisor',
+      userColor: '#888',
+      content: 'Ajustar termo',
+      status: 'open',
+      createdAt: '12:00',
+      replies: [],
+    });
+
+    const change = ChangeSet.of([{ from: 0, insert: 'Top: ' }], 'Hello World'.length);
+    await service.pushUpdates(
+      'doc-test-1',
+      'intro.tex',
+      0,
+      [{ clientID: 'u1', changes: change.toJSON() }],
+      'u1',
+      'Alice'
+    );
+
+    const comment = service.getComments('doc-test-1').find((c) => c.id === 'comm-sec');
+    assert.equal(comment?.from, 11);
+    assert.equal(comment?.to, 16);
+  });
+
+  test('markOwnershipRevoked deve impedir pushUpdates em RAM após perda de lease', async () => {
+    service.markOwnershipRevoked('doc-test-1');
+    const change = ChangeSet.of([{ from: 0, insert: 'Blocked ' }], initialDocContent.length);
+
+    try {
+      await service.pushUpdates(
+        'doc-test-1',
+        'main.tex',
+        0,
+        [{ clientID: 'u1', changes: change.toJSON() }],
+        'u1',
+        'Alice'
+      );
+      assert.fail('Deveria lançar CollabOwnershipLostError');
+    } catch (err) {
+      assert.ok(err instanceof CollabOwnershipLostError);
+    }
+  });
+
+  test('evictInactiveDocs não deve evictar documento com sala WS ativa e deve evictar quando inativo sem sala', async () => {
+    const activeEvicted = await service.evictInactiveDocs(0, () => true);
+    assert.equal(activeEvicted, 0);
+    assert.equal(service.getMemoryStats().activeDocumentsCount, 1);
+
+    const idleEvicted = await service.evictInactiveDocs(0, () => false);
+    assert.equal(idleEvicted, 1);
+    assert.equal(service.getMemoryStats().activeDocumentsCount, 0);
+  });
+
+  test('getProjectTextFileContent e updateProjectFileContent mantêm versão atômica e notificam sem girar epoch de main.tex', async () => {
+    const created = await service.createProjectTextFile('doc-test-1', 'refs.bib', '@article{a}');
+    const mainEpochBefore = service.getCollabEpoch('doc-test-1');
+
+    const change = ChangeSet.of(
+      [{ from: '@article{a}'.length, insert: '\n@book{b}' }],
+      '@article{a}'.length
+    );
+    await service.pushUpdates(
+      'doc-test-1',
+      'refs.bib',
+      0,
+      [{ clientID: 'u1', changes: change.toJSON() }],
+      'u1',
+      'Alice'
+    );
+
+    const atomicContent = await service.getProjectTextFileContent('doc-test-1', created.id);
+    assert.ok(atomicContent);
+    assert.equal(atomicContent?.content, '@article{a}\n@book{b}');
+    assert.equal(atomicContent?.version, 1);
+    assert.equal(atomicContent?.epoch, mainEpochBefore);
+
+    const events: Array<{ file: string; version: number; epoch: string }> = [];
+    const unsubscribe = service.onFileContentUpdated((ev) => events.push(ev));
+
+    await service.updateProjectFileContent(created.id, '@article{updated}', 'doc-test-1');
+    unsubscribe();
+
+    assert.equal(service.getCollabEpoch('doc-test-1'), mainEpochBefore);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].file, 'refs.bib');
+    assert.equal(events[0].version, 2);
+  });
+
+  test('compactação MAX_RETAINED_UPDATES (500) avança baseVersion e rejeita versões fora da janela', async () => {
+    let len = initialDocContent.length;
+    for (let i = 0; i < 505; i++) {
+      const ch = ChangeSet.of([{ from: len, insert: 'a' }], len);
+      await service.pushUpdates(
+        'doc-test-1',
+        'main.tex',
+        i,
+        [{ clientID: 'u1', changes: ch.toJSON() }],
+        'u1',
+        'Alice'
+      );
+      len += 1;
+    }
+
+    assert.equal(service.getCollabVersion('doc-test-1', 'main.tex'), 505);
+    assert.throws(
+      () => service.getUpdatesSince('doc-test-1', 'main.tex', 4),
+      CollabVersionOutOfSyncError
+    );
+
+    const staleChange = ChangeSet.of([{ from: 0, insert: 'X' }], initialDocContent.length);
+    try {
+      await service.pushUpdates(
+        'doc-test-1',
+        'main.tex',
+        4,
+        [{ clientID: 'u2', changes: staleChange.toJSON() }],
+        'u2',
+        'Bob'
+      );
+      assert.fail('Deveria lançar CollabVersionOutOfSyncError');
+    } catch (err) {
+      assert.ok(err instanceof CollabVersionOutOfSyncError);
+    }
   });
 });

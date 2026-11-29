@@ -18,7 +18,8 @@ export function EditorPage() {
         sx={{
           display: 'flex',
           flexDirection: 'column',
-          height: '100vh',
+          height: '100%',
+          minHeight: 0,
           overflow: 'hidden',
           backgroundColor: 'background.default',
           color: 'text.primary',

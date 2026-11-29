@@ -1,16 +1,37 @@
 import Box from '@mui/material/Box';
 import Stack from '@mui/material/Stack';
+import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
-import { CheckCircle2, Clock, CloudUpload, Code2, UserCheck, WifiOff } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  CloudUpload,
+  Code2,
+  UserCheck,
+  WifiOff,
+} from 'lucide-react';
+import { UiLanguage } from '../../../types/settings';
+import { getTranslations } from '../../../utils/i18n';
 import { SaveStatus } from '../types/collab.types';
 
 export interface EditorStatusBarProps {
   saveStatus: SaveStatus;
   lastSavedAt: string | null;
   activeEditor: { userName: string; color: string; action: string } | null;
+  uiLanguage?: UiLanguage;
+  grammarError?: string | null;
 }
 
-export function EditorStatusBar({ saveStatus, lastSavedAt, activeEditor }: EditorStatusBarProps) {
+export function EditorStatusBar({
+  saveStatus,
+  lastSavedAt,
+  activeEditor,
+  uiLanguage = 'pt-BR',
+  grammarError = null,
+}: EditorStatusBarProps) {
+  const t = getTranslations(uiLanguage).statusBar;
+
   return (
     <Box
       sx={{
@@ -59,7 +80,7 @@ export function EditorStatusBar({ saveStatus, lastSavedAt, activeEditor }: Edito
           >
             <WifiOff size={13} />
             <Typography component="span" sx={{ fontSize: '0.75rem' }}>
-              Modo Offline (Somente Leitura)
+              {t.offlineLabel}
             </Typography>
           </Stack>
         )}
@@ -77,7 +98,7 @@ export function EditorStatusBar({ saveStatus, lastSavedAt, activeEditor }: Edito
           >
             <CheckCircle2 size={13} />
             <Typography component="span" sx={{ fontSize: '0.75rem' }}>
-              Sincronizado
+              {t.syncedLabel}
             </Typography>
           </Stack>
         )}
@@ -95,7 +116,7 @@ export function EditorStatusBar({ saveStatus, lastSavedAt, activeEditor }: Edito
           >
             <Clock size={13} />
             <Typography component="span" sx={{ fontSize: '0.75rem' }}>
-              Buffer Redis (3s)
+              {t.pendingLabel}
             </Typography>
           </Stack>
         )}
@@ -113,17 +134,17 @@ export function EditorStatusBar({ saveStatus, lastSavedAt, activeEditor }: Edito
           >
             <CloudUpload size={13} />
             <Typography component="span" sx={{ fontSize: '0.75rem' }}>
-              Gravando snapshot...
+              {t.savingLabel}
             </Typography>
           </Stack>
         )}
 
         <Typography sx={{ color: 'text.secondary', fontSize: '0.73rem' }}>
           {saveStatus === 'offline'
-            ? 'Edição desativada sem conexão'
+            ? t.offlineDesc
             : lastSavedAt
-              ? `Salvo às ${lastSavedAt}`
-              : 'Sincronizado'}
+              ? `${t.savedAt} ${lastSavedAt}`
+              : t.syncedLabel}
         </Typography>
 
         {activeEditor && (
@@ -153,6 +174,27 @@ export function EditorStatusBar({ saveStatus, lastSavedAt, activeEditor }: Edito
           </Box>
         )}
       </Stack>
+
+      {grammarError && (
+        <Tooltip title={grammarError}>
+          <Stack
+            direction="row"
+            spacing={0.5}
+            sx={{
+              alignItems: 'center',
+              color: 'error.main',
+              fontSize: '0.73rem',
+              fontWeight: 600,
+              cursor: 'help',
+            }}
+          >
+            <AlertTriangle size={13} />
+            <Typography component="span" sx={{ fontSize: '0.73rem', fontWeight: 600 }}>
+              {uiLanguage === 'en' ? 'Spellcheck error' : 'Erro no corretor'}
+            </Typography>
+          </Stack>
+        </Tooltip>
+      )}
     </Box>
   );
 }

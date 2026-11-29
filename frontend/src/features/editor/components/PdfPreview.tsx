@@ -1,10 +1,12 @@
-import { AlertTriangle, Download, ExternalLink, FileCheck, RefreshCw } from 'lucide-react';
 import Box from '@mui/material/Box';
-import Stack from '@mui/material/Stack';
-import Typography from '@mui/material/Typography';
 import Button from '@mui/material/Button';
-import Tooltip from '@mui/material/Tooltip';
 import CircularProgress from '@mui/material/CircularProgress';
+import Stack from '@mui/material/Stack';
+import Tooltip from '@mui/material/Tooltip';
+import Typography from '@mui/material/Typography';
+import { AlertTriangle, Download, ExternalLink, FileCheck, RefreshCw } from 'lucide-react';
+import { CompilerEngine, UiLanguage } from '../../../types/settings';
+import { getTranslations } from '../../../utils/i18n';
 
 export interface PdfPreviewProps {
   pdfBlobUrl: string | null;
@@ -13,6 +15,8 @@ export interface PdfPreviewProps {
   lastCompiledAt: string | null;
   themeMode?: 'light' | 'dark';
   invertPdfDark?: boolean;
+  engine?: CompilerEngine;
+  uiLanguage?: UiLanguage;
   onRecompile: () => void;
   isOnline?: boolean;
 }
@@ -24,9 +28,13 @@ export function PdfPreview({
   lastCompiledAt,
   themeMode = 'dark',
   invertPdfDark = true,
+  engine = 'pdflatex',
+  uiLanguage = 'pt-BR',
   onRecompile,
   isOnline = true,
 }: PdfPreviewProps) {
+  const t = getTranslations(uiLanguage).pdf;
+
   return (
     <Box
       sx={{
@@ -55,14 +63,7 @@ export function PdfPreview({
         }}
       >
         <Stack direction="row" spacing={1.5} sx={{ alignItems: 'center' }}>
-          <Tooltip
-            title={
-              !isOnline
-                ? 'Compilação desativada em modo offline'
-                : 'Recompilar código LaTeX (Ctrl+Enter)'
-            }
-            arrow
-          >
+          <Tooltip title={!isOnline ? t.offlineTooltip : t.recompileTooltip} arrow>
             <span>
               <Button
                 variant="contained"
@@ -81,7 +82,7 @@ export function PdfPreview({
                   },
                 }}
               >
-                {isCompiling ? 'Compilando...' : 'Recompile'}
+                {isCompiling ? t.compiling : t.recompile}
               </Button>
             </span>
           </Tooltip>
@@ -90,7 +91,7 @@ export function PdfPreview({
             <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', color: '#10b981' }}>
               <FileCheck size={14} />
               <Typography component="span" sx={{ fontSize: '0.74rem', fontWeight: 500 }}>
-                PDF atualizado ({lastCompiledAt})
+                {t.updated} ({lastCompiledAt})
               </Typography>
             </Stack>
           )}
@@ -117,7 +118,7 @@ export function PdfPreview({
                 },
               }}
             >
-              Baixar
+              {t.download}
             </Button>
 
             <Button
@@ -140,7 +141,7 @@ export function PdfPreview({
                 },
               }}
             >
-              Nova Aba
+              {t.newTab}
             </Button>
           </Stack>
         )}
@@ -174,7 +175,7 @@ export function PdfPreview({
             >
               <AlertTriangle size={16} />
               <Typography sx={{ fontWeight: 600, fontSize: '0.85rem' }}>
-                Falha de Compilação do LaTeX
+                {t.compilationFailed}
               </Typography>
             </Stack>
             <Box
@@ -250,7 +251,7 @@ export function PdfPreview({
                 color: 'text.primary',
               }}
             >
-              Nenhum PDF compilado ainda
+              {t.noPdf}
             </Typography>
             <Typography
               sx={{
@@ -260,8 +261,7 @@ export function PdfPreview({
                 color: 'text.secondary',
               }}
             >
-              Clique em <strong>Recompile</strong> acima para compilar o código LaTeX no
-              micro-serviço TeX Live.
+              {t.noPdfDesc}
             </Typography>
           </Stack>
         ) : (
@@ -282,7 +282,7 @@ export function PdfPreview({
                 color: 'text.primary',
               }}
             >
-              Compilando documento via pdflatex...
+              {t.compilingVia} {engine}...
             </Typography>
           </Stack>
         )}

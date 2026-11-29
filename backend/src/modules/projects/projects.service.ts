@@ -93,7 +93,8 @@ export class ProjectsService {
       }
 
       const templatesService = new TemplatesService();
-      const { buffer: zipBuffer, template } = await templatesService.getTemplateBundle(targetTemplateId);
+      const { buffer: zipBuffer, template } =
+        await templatesService.getTemplateBundle(targetTemplateId);
       parsedZip = parseLatexZip(zipBuffer);
       if (parsedZip.rootDoc) {
         detectedMainEntryPath = parsedZip.rootDoc.path;

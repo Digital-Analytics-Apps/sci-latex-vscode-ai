@@ -11,6 +11,7 @@ export const autocompleteCompart = new Compartment();
 export const linterCompart = new Compartment();
 export const grammarLinterCompart = new Compartment();
 export const readOnlyCompart = new Compartment();
+export const phrasesCompart = new Compartment();
 
 const spellcheckExtensionCache: Record<string, Extension> = {};
 
@@ -18,6 +19,7 @@ export function getSpellcheckExtension(enabled: boolean, lang: string): Extensio
   const key = `${enabled}_${lang || 'pt-BR'}`;
   if (!spellcheckExtensionCache[key]) {
     spellcheckExtensionCache[key] = EditorView.contentAttributes.of({
+      'aria-label': 'Editor de código LaTeX',
       spellcheck: enabled ? 'true' : 'false',
       lang: lang || 'pt-BR',
       autocorrect: 'off',

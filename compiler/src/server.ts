@@ -58,15 +58,36 @@ interface CompileFileItem {
   url?: string;
 }
 
+type TexEngine = 'pdflatex' | 'xelatex' | 'lualatex';
+const ALLOWED_ENGINES = new Set<TexEngine>(['pdflatex', 'xelatex', 'lualatex']);
+
 interface CompileRequestBody {
   documentId?: string;
   mainEntry?: string; // padrão: 'main.tex'
-  content?: string;   // retrocompatibilidade para chamada simples com 1 arquivo
+  content?: string; // retrocompatibilidade para chamada simples com 1 arquivo
   files?: CompileFileItem[];
+  engine?: TexEngine;
+  draftMode?: boolean;
+  stopOnError?: boolean;
 }
 
 fastify.post<{ Body: CompileRequestBody }>('/compile', async (request, reply) => {
-  const { content, files, mainEntry, documentId = 'doc' } = request.body || {};
+  const {
+    content,
+    files,
+    mainEntry,
+    documentId = 'doc',
+    engine = 'pdflatex',
+    draftMode = false,
+    stopOnError = false,
+  } = request.body || {};
+
+  if (!ALLOWED_ENGINES.has(engine)) {
+    return reply.status(400).send({
+      success: false,
+      error: `Engine LaTeX inválida: "${String(engine)}". Permitidas: pdflatex, xelatex, lualatex.`,
+    });
+  }
 
   if (!content && (!files || files.length === 0)) {
     return reply.status(400).send({
@@ -117,6 +138,9 @@ fastify.post<{ Body: CompileRequestBody }>('/compile', async (request, reply) =>
         await fs.mkdir(path.dirname(targetPath), { recursive: true });
 
         if (file.type === 'binary_url' && file.url) {
+          if (draftMode) {
+            continue;
+          }
           try {
             const res = await fetch(file.url);
             if (!res.ok) {
@@ -139,7 +163,6 @@ fastify.post<{ Body: CompileRequestBody }>('/compile', async (request, reply) =>
       await fs.writeFile(texPath, content, 'utf-8');
     }
 
-    const safeMainEntry = path.normalize(mainEntry).replace(/^(\.\.[\/\\])+/, '');
     const entryFullPath = path.join(sandboxDir, safeMainEntry);
     const entryBaseName = path.parse(safeMainEntry).name;
 
@@ -179,16 +202,16 @@ fastify.post<{ Body: CompileRequestBody }>('/compile', async (request, reply) =>
       });
     };
 
-    // 3. Executa pdflatex com proteções de segurança (-no-shell-escape)
-    // Passe 1: Gera .aux inicial e primeira saída
-    const pdflatexArgs = [
+    // 3. Executa o motor TeX selecionado com proteções de segurança (-no-shell-escape)
+    const texArgs = [
       '-interaction=nonstopmode',
+      ...(stopOnError ? ['-halt-on-error'] : []),
       '-no-shell-escape',
       `-output-directory=${sandboxDir}`,
-      entryFullPath,
+      ...(draftMode ? [`\\PassOptionsToPackage{draft}{graphicx}\\input{${entryFullPath}}`] : [entryFullPath]),
     ];
 
-    let compileResult = await runProcess('pdflatex', pdflatexArgs);
+    let compileResult = await runProcess(engine, texArgs);
 
     // Se gerou .aux, verifica se há citações bibliográficas que requerem bibtex
     const auxPath = path.join(sandboxDir, `${entryBaseName}.aux`);
@@ -214,16 +237,16 @@ fastify.post<{ Body: CompileRequestBody }>('/compile', async (request, reply) =>
     if (requiresBiber) {
       request.log.info({ jobId, entryBaseName }, 'Executando biber para resolver citações com biblatex');
       await runProcess('biber', [entryBaseName], 20000);
-      await runProcess('pdflatex', pdflatexArgs);
+      await runProcess(engine, texArgs);
     } else if (requiresBibtex) {
       request.log.info({ jobId, entryBaseName }, 'Executando bibtex para resolver citações bibliográficas');
       await runProcess('bibtex', [entryBaseName], 15000);
       // Passe 2 pós-bibtex para incorporar as referências
-      await runProcess('pdflatex', pdflatexArgs);
+      await runProcess(engine, texArgs);
     }
 
     // Passe final de consolidação de referências cruzadas (\ref, \label, sumário)
-    compileResult = await runProcess('pdflatex', pdflatexArgs);
+    compileResult = await runProcess(engine, texArgs);
 
     const pdfPath = path.join(sandboxDir, `${entryBaseName}.pdf`);
     const logPath = path.join(sandboxDir, `${entryBaseName}.log`);

@@ -1,4 +1,45 @@
+import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { tags as t } from '@lezer/highlight';
 import { EditorView } from '@codemirror/view';
+
+// Realce sintático otimizado para fundo escuro (corrige contraste do defaultHighlightStyle no dark mode)
+export const codeMirrorDarkHighlightStyle = HighlightStyle.define([
+  { tag: t.keyword, color: '#38bdf8', fontWeight: '600' },
+  { tag: [t.name, t.deleted, t.character, t.propertyName, t.macroName], color: '#e2e8f0' },
+  { tag: [t.function(t.variableName), t.labelName], color: '#34d399' },
+  { tag: [t.color, t.constant(t.name), t.standard(t.name)], color: '#f472b6' },
+  { tag: [t.definition(t.name), t.separator], color: '#cbd5e1' },
+  {
+    tag: [
+      t.typeName,
+      t.className,
+      t.number,
+      t.changed,
+      t.annotation,
+      t.modifier,
+      t.self,
+      t.namespace,
+    ],
+    color: '#fbbf24',
+  },
+  {
+    tag: [t.operator, t.operatorKeyword, t.url, t.escape, t.regexp, t.link, t.special(t.string)],
+    color: '#22d3ee',
+  },
+  { tag: [t.meta, t.comment], color: '#94a3b8', fontStyle: 'italic' },
+  { tag: t.strong, fontWeight: 'bold' },
+  { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.strikethrough, textDecoration: 'line-through' },
+  { tag: t.link, color: '#38bdf8', textDecoration: 'underline' },
+  { tag: t.heading, fontWeight: 'bold', color: '#60a5fa' },
+  { tag: [t.atom, t.bool, t.special(t.variableName)], color: '#c084fc' },
+  { tag: [t.processingInstruction, t.string, t.inserted], color: '#86efac' },
+  { tag: t.invalid, color: '#f87171' },
+]);
+
+export const codeMirrorDarkSyntaxHighlighting = syntaxHighlighting(codeMirrorDarkHighlightStyle, {
+  fallback: true,
+});
 
 // Tema Escuro Oficial Overleaf
 export const codeMirrorDarkTheme = EditorView.theme({

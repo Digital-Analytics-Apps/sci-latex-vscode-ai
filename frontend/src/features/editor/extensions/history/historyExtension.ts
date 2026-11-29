@@ -59,11 +59,17 @@ export function getHistoryStatus(state: EditorState): HistoryStatus {
 }
 
 export function triggerUndo(view: EditorView): boolean {
-  return undo(view);
+  if (view.state.readOnly) return false;
+  const result = undo(view);
+  view.focus();
+  return result;
 }
 
 export function triggerRedo(view: EditorView): boolean {
-  return redo(view);
+  if (view.state.readOnly) return false;
+  const result = redo(view);
+  view.focus();
+  return result;
 }
 
 export function triggerUndoSelection(view: EditorView): boolean {

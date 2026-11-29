@@ -1,17 +1,24 @@
 # 📌 Status de Desenvolvimento & Guia de Retomada (`STATUS.md`)
 
 **Projeto:** SCIA — Scientific Collaboration and Intelligent Assistance (`sci-latex-vscode`)  
-**Última Atualização:** 22 de Novembro de 2026  
-**Status Geral do Projeto:** 🟢 **Arquitetura de Persistência Canônica do Editor Colaborativo Concluída, Implementada e Validada em Produção (ADR-007 Unificada & Spec Atualizados).**
-- **Persistência de Documentos LaTeX (`.tex`) e Colaboração:**
-  1. **ADR-007 Unificada e Canônica:** ADR-007 consolidada e aprovada (`docs/architecture/adrs/adr-007-collaborative-editor-architecture-scaling.md`), integrando os 6 pilares de autoridade single-writer OT, ciclo de vida do Fencing Token, snapshots multi-arquivo e protocolo de resiliência.
-  2. **Ciclo Atômico de Fencing Token (Martin Kleppmann):** Aquisição transacional no PostgreSQL (`UPDATE "Project" SET "ownerGeneration" = "ownerGeneration" + 1 ... RETURNING "ownerGeneration"`) e barreira atômica no flush do Checkpoint (`UPDATE "Project" SET ... WHERE "id" = :id AND "ownerGeneration" = :myGen AND "currentVersion" = :expectedOldVersion`). Eliminação definitiva de qualquer TOCTOU ou risco de split-brain em cenários de partição de rede K8s ou garbage collection pauses.
-  3. **Snapshots Multi-Arquivo com Manifesto JSONB:** Cada snapshot consolida a árvore completa do artigo acadêmico (`schemaVersion: 1, projectId, projectVersion, mainEntryPath, files: [{ path, type, sha256, storageKey, content? }]`), garantindo restauração consistente integral e rollback com expurgo de arquivos criados a posteriori.
-  4. **Hashes SHA-256 e MinIO Content-Addressed:** Cálculo de SHA-256 para cada arquivo textual (`contentHash`) e ativos binários armazenados sob chave imutável content-addressed (`projects/:projectId/assets/:sha256-:filename`), otimizando o cache do TeX Live Compiler.
-  5. **Local Outbox com IndexedDB no Frontend:** Mutações enfileiradas na fila local `sci_latex_outbox` (`sci_latex_editor_db`), suportando duplo ACK (`OPERATION_ACK` / `ACK_DELTA` para confirmação em RAM e `PERSISTENCE_ACK` para expurgo após snapshot gravado no PostgreSQL) com sincronização e drain automático após reconexão.
-  6. **Despacho Direto e Síncrono de Deltas Remotos (`onRegisterRemoteDeltaListener`):** Eliminação de batching assíncrono do React no caminho crítico dos deltas remotos (`DELTA_BROADCAST`), despachando cada operação atômica de forma síncrona diretamente para o CodeMirror (`Transaction.remote.of(true)`).
-  7. **Protocolo Canônico de Reconciliação (`REQUEST_RECONCILE` & `RECONCILE_SYNC`):** Ao concluir a drenagem do outbox ou restabelecer a rede, o cliente solicita a consolidação canônica do servidor. O CodeMirror aplica a sincronização através de diff inteligente de prefixo e sufixo comum, preservando estritamente a seleção do cursor do usuário sem necessidade de recarga da página (`F5`).
-- **Métricas Atuais de Testes:** 91/91 testes de backend aprovados (`vitest`), build de produção do frontend concluído com 0 erros (`tsc -b && vite build`) e containers Docker reiniciados e saudáveis.
+**Última Atualização:** 29 de Novembro de 2026  
+**Status Geral do Projeto:** 🟢 **Refatoração Canônica do Editor Colaborativo Concluída: `@codemirror/collab` Puro, Distinção dos 3 Estados Arquiteturais, Fencing Incondicional e Suíte de Benchmarks 100% Aprovada.**
+- **Auditoria & Refatoração do Editor Colaborativo (Fases 1 a 7 do PLAN_EDITOR_COLLAB_REFACTOR.md):**
+  1. **Separação Explícita dos 3 Estados Arquiteturais:**
+     - **Estado 1 (`getSyncedVersion`):** Versão sincronizada pelo `@codemirror/collab` no cliente (ViewPlugin).
+     - **Estado 2 (`ActiveDocState` em RAM):** Atualização aceita pela autoridade única (pod dono) no backend sob lock sequencial por documento e `collabEpoch`.
+     - **Estado 3 (`PostgreSQL`):** Checkpoint atômico e durável persistido no banco com Fencing Token (`ownerGeneration`) e `expectedOldVersion`.
+  2. **Motor OT Puro `@codemirror/collab`:**
+     - Remoção completa do motor dual legado (`APPLY_DELTA`/`editorStateCache.ts`).
+     - Frontend com rebase automático (`rebaseUnconfirmedOverContent`), campos `syncedDocField` e `syncedUpdatesAppliedEffect`, preservação de `unconfirmed` durante resync de abas secundárias e atomicidade em `fetchFileContent`.
+  3. **Proteção Split-Brain & Fencing Token Monotônico:**
+     - `PrismaDocumentsRepository.saveCheckpoint` com barreira SQL incondicional (`WHERE "id" = :id AND "ownerGeneration" = :myGen AND "currentVersion" = :expectedOldVersion`).
+     - Tratamento estrito de fail-closed no Redis (`REDIS_FAIL_CLOSED=true`), revogação imediata em falhas de lease heartbeat e Pod-to-Pod WS + REST relay entre pods K8s.
+  4. **Suíte Completa de Benchmarks do Editor Aprovada:**
+     - **Teste 1 (Latência OT):** 75/75 operações aceitas entre 5 clientes concorrentes, 0 erros WS, latência p50 de 10.68ms e convergência 100% idêntica.
+     - **Teste 3 (Fencing Split-Brain):** Bloqueio comprovado de pod zumbi e de versão stale no Postgres via `ownerGeneration`.
+     - **Teste 2 (Chaos Engineering SIGTERM):** Zero perda de dados entre Estado 2 (RAM) e Estado 3 (PostgreSQL) com migração correta para novo `collabEpoch` no cold start.
+  5. **Métricas Atuais de Testes:** 109/109 testes de backend aprovados (`vitest`), 17/17 testes de frontend aprovados (`vitest`), build do frontend com 0 erros (`tsc -b && vite build`) e containers Docker saudáveis.
 - **Reorganização Estrutural da Documentação (`docs/`):**
   1. **Taxonomia Padronizada:** A raiz de `docs/` foi saneada e organizada em domínios canônicos: `architecture/` (análises, banco e topologia), `product/` (diretrizes e jornadas), `specs/` (pasta única com TRD, design system e features), `planning/` (status, roadmap, planos e discussões), `guides/` (infraestrutura, observabilidade e AIOps) e `assets/` (imagens, mídia e apresentações).
   2. **Unificação e Eliminação de Duplicidades:** Pasta `specs` duplicada removida de `planning/`, mapa mental de literatura incorporado em [`literature-intelligence-spec.md`](../specs/literature-intelligence-spec.md) e guias redundantes de observabilidade consolidados em [`guia-observabilidade.md`](../guides/observability/guia-observabilidade.md).
@@ -52,6 +59,14 @@
 
 ### 🔍 Estado Atual da Aplicação
   * **Branch Ativa:** `dev`
+  * **Refatoração Canônica do Editor Colaborativo & 3 Estados (Concluído & Validado):**
+    * **Invariantes do `@codemirror/collab`:** Motor puramente baseado no protocolo oficial do CodeMirror 6, eliminando definitivamente engines duais (`APPLY_DELTA`/`editorStateCache.ts`).
+    * **Distinção Rígida dos 3 Estados:**
+      1. *Estado 1 (Cliente):* `getSyncedVersion(state)` pelo `@codemirror/collab`.
+      2. *Estado 2 (Autoridade em RAM):* Pod dono processa sob `withDocumentLock(documentId)` com geração de `collabEpoch`.
+      3. *Estado 3 (PostgreSQL):* Checkpoint atômico e durável com `ownerGeneration` incondicional no SQL.
+    * **Resiliência Multi-Pod:** Relay transparente de WebSocket e REST entre Pods no Kubernetes caso o cliente conecte em um pod não-titular, com fail-closed estrito no Redis (`REDIS_FAIL_CLOSED=true`).
+    * **Cobertura de Testes e Benchmarks:** 100% de aprovação na suíte `npm run benchmarks` (Teste 1 Latência OT, Teste 2 Chaos Engineering SIGTERM e Teste 3 Fencing Split-Brain).
   * **Modo Offline, Local Outbox e Resiliência do Editor Colaborativo (Concluído & Validado):**
     * **Boundary Global de Conectividade:** `NetworkStatusProvider` (`NetworkConnectivityBoundary`) envolvendo o app raiz, com listeners reativos para `online` e `offline`, integrando `onlineManager` do TanStack Query e snackbar temporário informativo (6s) com opção de fechar.
     * **Modo Somente Leitura Offline:** Ao cair a conexão (`!isOnline`), o editor CodeMirror 6 entra automaticamente em modo read-only e a compilação TeX Live é desativada com tooltip explicativo.

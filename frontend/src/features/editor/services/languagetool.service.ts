@@ -1,4 +1,5 @@
-import { httpClient } from '../../../api/httpClient';
+import axios from 'axios';
+import { getErrorMessage, httpClient } from '../../../api/httpClient';
 
 export interface LanguageToolReplacement {
   value: string;
@@ -25,8 +26,10 @@ export interface LanguageToolMatch {
 
 export interface CheckGrammarResponse {
   matches: LanguageToolMatch[];
-  status: 'ok' | 'unavailable';
-  message?: string;
+  language?: {
+    name: string;
+    code: string;
+  };
 }
 
 /**
@@ -54,7 +57,6 @@ export function prepareLatexForLint(text: string): string {
   masked = masked.replace(/\\\([\s\S]*?\\\)/g, (match) => match.replace(/[^\r\n]/g, ' '));
 
   // 4. Mascara comandos técnicos com seus argumentos (identificadores não são texto natural)
-  // Ex: \documentclass[...]{...}, \usepackage{...}, \begin{...}, \end{...}, \cite{...}, \ref{...}, \label{...}
   const technicalCommandRegex =
     /\\(?:documentclass|usepackage|begin|end|cite|citep|citet|ref|pageref|label|input|include|bibliography|bibliographystyle)\*?(?:\[[^\]]*\])?(?:\{[^}]*\})?/g;
   masked = masked.replace(technicalCommandRegex, (match) => match.replace(/[^\r\n]/g, ' '));
@@ -67,19 +69,19 @@ export function prepareLatexForLint(text: string): string {
 }
 
 /**
- * Envia texto limpo/mascarado para o LanguageTool através da rota de API do backend
- * com fallback direto para servidor local ou público.
+ * Envia texto mascarado para verificação no endpoint LanguageTool do backend.
+ * Não utiliza fallbacks silenciosos: falhas do serviço são propagadas para exibição explícita.
  */
 export async function checkGrammarAndSpelling(
   text: string,
   language = 'pt-BR',
-  options?: { signal?: AbortSignal; customUrl?: string }
+  options?: { signal?: AbortSignal }
 ): Promise<LanguageToolMatch[]> {
   if (!text || !text.trim()) return [];
 
   const maskedText = prepareLatexForLint(text);
+  if (!maskedText.trim()) return [];
 
-  // 1. Tenta rota do backend Fastify (/api/languagetool/check)
   try {
     const res = await httpClient.post<CheckGrammarResponse>(
       '/languagetool/check',
@@ -89,54 +91,22 @@ export async function checkGrammarAndSpelling(
       },
       {
         signal: options?.signal,
-        timeout: 7000,
+        timeout: 25000,
       }
     );
 
-    if (res.data && Array.isArray(res.data.matches)) {
-      return res.data.matches;
+    if (!res.data || !Array.isArray(res.data.matches)) {
+      throw new Error('Resposta inválida do serviço de correção gramatical.');
     }
-  } catch (backendErr: unknown) {
-    // Se a requisição foi abortada pelo usuário ao digitar mais caracteres, não faz fallback
-    if (backendErr instanceof Error && backendErr.name === 'CanceledError') {
+
+    return res.data.matches;
+  } catch (error: unknown) {
+    if (axios.isCancel(error)) {
       return [];
     }
+    throw new Error(
+      getErrorMessage(error, 'Serviço de correção ortográfica/gramatical indisponível'),
+      { cause: error }
+    );
   }
-
-  // 2. Fallback direto caso o backend esteja em modo headless ou customUrl seja fornecida
-  const directEndpoint =
-    options?.customUrl ||
-    (typeof window !== 'undefined' && window.location.hostname === 'localhost'
-      ? 'http://localhost:8081/v2/check'
-      : null);
-
-  if (directEndpoint) {
-    try {
-      const params = new URLSearchParams({
-        text: maskedText,
-        language,
-        enabledOnly: 'false',
-      });
-
-      const directRes = await fetch(directEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: params,
-        signal: options?.signal,
-      });
-
-      if (directRes.ok) {
-        const json = (await directRes.json()) as {
-          matches?: LanguageToolMatch[];
-        };
-        if (Array.isArray(json.matches)) {
-          return json.matches;
-        }
-      }
-    } catch {
-      // Falha silenciosa quando LanguageTool local não está ativo
-    }
-  }
-
-  return [];
 }

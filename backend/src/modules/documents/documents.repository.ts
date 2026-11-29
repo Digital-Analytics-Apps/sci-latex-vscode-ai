@@ -35,9 +35,25 @@ export interface IDocumentsRepository {
   getSnapshots(documentId: string): Promise<DocumentSnapshot[]>;
   listProjectFiles(documentId: string): Promise<ProjectFile[]>;
   findProjectFileById(fileId: string): Promise<ProjectFile | null>;
+  findProjectFileByIdAndDocument(documentId: string, fileId: string): Promise<ProjectFile | null>;
   saveProjectFile(file: ProjectFile): Promise<ProjectFile>;
   updateProjectFileContent(fileId: string, content: string): Promise<ProjectFile>;
+  updateProjectFileContentForDocument(
+    documentId: string,
+    fileId: string,
+    content: string
+  ): Promise<ProjectFile | null>;
   deleteProjectFile(fileId: string): Promise<void>;
+  deleteProjectFileForDocument(documentId: string, fileId: string): Promise<boolean>;
+  getProjectAccess(
+    projectId: string,
+    userId: string
+  ): Promise<{
+    exists: boolean;
+    coordinatorId: string | null;
+    managerId: string | null;
+    memberRole: string | null;
+  }>;
   listComments(projectId: string): Promise<ReviewComment[]>;
   saveComment(comment: ReviewComment): Promise<ReviewComment>;
   updateComment(comment: ReviewComment): Promise<ReviewComment | null>;
@@ -223,55 +239,51 @@ export class PrismaDocumentsRepository implements IDocumentsRepository {
     const mainHash = createHash('sha256').update(mainContent, 'utf-8').digest('hex');
 
     await prisma.$transaction(async (tx) => {
-      // 1. Validação e Persistência Atômica do Fencing Token & Versão de Projeto
+      // 1. Validação e Persistência Atômica Incondicional do Fencing Token & Versão de Projeto
       if (
-        typeof ownerGeneration === 'number' &&
-        ownerGeneration > 0 &&
-        typeof expectedOldVersion === 'number' &&
-        expectedOldVersion > 0
+        typeof ownerGeneration !== 'number' ||
+        ownerGeneration < 0 ||
+        typeof expectedOldVersion !== 'number' ||
+        expectedOldVersion <= 0
       ) {
-        const rowsAffected = await tx.$executeRaw`
-          UPDATE "Project"
-          SET "currentVersion" = ${version}, "updatedAt" = NOW()
-          WHERE "id" = ${documentId}
-            AND "ownerGeneration" = ${ownerGeneration}
-            AND "currentVersion" = ${expectedOldVersion};
-        `;
+        throw new Error(
+          `[CheckpointIntegrityError] Checkpoint rejeitado para "${documentId}": ownerGeneration (${ownerGeneration}) e expectedOldVersion (${expectedOldVersion}) inválidos.`
+        );
+      }
 
-        if (rowsAffected === 0) {
-          const currentProject = await tx.project.findUnique({
-            where: { id: documentId },
-            select: { currentVersion: true, ownerGeneration: true },
-          });
+      const rowsAffected = await tx.$executeRaw`
+        UPDATE "Project"
+        SET "currentVersion" = ${version}, "updatedAt" = NOW()
+        WHERE "id" = ${documentId}
+          AND "ownerGeneration" = ${ownerGeneration}
+          AND "currentVersion" = ${expectedOldVersion};
+      `;
 
-          if (!currentProject) {
-            throw new Error(`[DocumentIntegrityError] Projeto "${documentId}" não encontrado.`);
-          }
+      if (rowsAffected === 0) {
+        const currentProject = await tx.project.findUnique({
+          where: { id: documentId },
+          select: { currentVersion: true, ownerGeneration: true },
+        });
 
-          if (currentProject.ownerGeneration > ownerGeneration) {
-            throw new Error(
-              `[Fencing Token Conflict] Pod foi destronado: geração no banco (${currentProject.ownerGeneration}) é superior à geração do processo (${ownerGeneration}).`
-            );
-          }
+        if (!currentProject) {
+          throw new Error(`[DocumentIntegrityError] Projeto "${documentId}" não encontrado.`);
+        }
 
-          if (currentProject.currentVersion > expectedOldVersion) {
-            throw new Error(
-              `[Conflict] Concorrência otimista falhou: versão atual do banco (${currentProject.currentVersion}) é mais recente que a esperada (${expectedOldVersion}).`
-            );
-          }
-
+        if (currentProject.ownerGeneration > ownerGeneration) {
           throw new Error(
-            `[CheckpointConflict] Concorrência rejeitada no documento "${documentId}" (versão esperada ${expectedOldVersion}, atual ${currentProject.currentVersion}; geração ${ownerGeneration}, banco ${currentProject.ownerGeneration}).`
+            `[Fencing Token Conflict] Pod foi destronado: geração no banco (${currentProject.ownerGeneration}) é superior à geração do processo (${ownerGeneration}).`
           );
         }
-      } else {
-        await tx.project.update({
-          where: { id: documentId },
-          data: {
-            currentVersion: version,
-            ...(typeof ownerGeneration === 'number' ? { ownerGeneration } : {}),
-          },
-        });
+
+        if (currentProject.currentVersion > expectedOldVersion) {
+          throw new Error(
+            `[Conflict] Concorrência otimista falhou: versão atual do banco (${currentProject.currentVersion}) é mais recente que a esperada (${expectedOldVersion}).`
+          );
+        }
+
+        throw new Error(
+          `[CheckpointConflict] Concorrência rejeitada no documento "${documentId}" (versão esperada ${expectedOldVersion}, atual ${currentProject.currentVersion}; geração ${ownerGeneration}, banco ${currentProject.ownerGeneration}).`
+        );
       }
 
       // 2. Atualiza arquivo principal com cálculo de hash SHA-256
@@ -611,6 +623,29 @@ export class PrismaDocumentsRepository implements IDocumentsRepository {
     };
   }
 
+  async findProjectFileByIdAndDocument(
+    documentId: string,
+    fileId: string
+  ): Promise<ProjectFile | null> {
+    const f = await prisma.projectFile.findFirst({
+      where: { id: fileId, projectId: documentId },
+    });
+    if (!f) return null;
+
+    return {
+      id: f.id,
+      documentId: f.projectId,
+      path: f.path,
+      fileType: f.fileType,
+      mimeType: f.mimeType,
+      sizeBytes: Number(f.sizeBytes),
+      contentHash: f.contentHash,
+      storageKey: f.storageKey,
+      content: f.content,
+      createdAt: f.createdAt.toISOString(),
+    };
+  }
+
   async saveProjectFile(file: ProjectFile): Promise<ProjectFile> {
     const calculatedHash =
       file.contentHash ||
@@ -679,8 +714,62 @@ export class PrismaDocumentsRepository implements IDocumentsRepository {
       createdAt: updated.createdAt.toISOString(),
     };
   }
+
+  async updateProjectFileContentForDocument(
+    documentId: string,
+    fileId: string,
+    content: string
+  ): Promise<ProjectFile | null> {
+    const existing = await prisma.projectFile.findFirst({
+      where: { id: fileId, projectId: documentId },
+      select: { id: true },
+    });
+    if (!existing) return null;
+    return this.updateProjectFileContent(fileId, content);
+  }
+
   async deleteProjectFile(fileId: string): Promise<void> {
     await prisma.projectFile.delete({ where: { id: fileId } });
+  }
+
+  async deleteProjectFileForDocument(documentId: string, fileId: string): Promise<boolean> {
+    const result = await prisma.projectFile.deleteMany({
+      where: { id: fileId, projectId: documentId },
+    });
+    return result.count > 0;
+  }
+
+  async getProjectAccess(
+    projectId: string,
+    userId: string
+  ): Promise<{
+    exists: boolean;
+    coordinatorId: string | null;
+    managerId: string | null;
+    memberRole: string | null;
+  }> {
+    const project = await prisma.project.findUnique({
+      where: { id: projectId },
+      select: {
+        id: true,
+        coordinatorId: true,
+        managerId: true,
+        members: {
+          where: { userId },
+          select: { role: true },
+          take: 1,
+        },
+      },
+    });
+    if (!project) {
+      return { exists: false, coordinatorId: null, managerId: null, memberRole: null };
+    }
+    return {
+      exists: true,
+      coordinatorId: project.coordinatorId,
+      managerId: project.managerId,
+      memberRole: project.members[0]?.role ?? null,
+    };
   }
 
   async listComments(projectId: string): Promise<ReviewComment[]> {

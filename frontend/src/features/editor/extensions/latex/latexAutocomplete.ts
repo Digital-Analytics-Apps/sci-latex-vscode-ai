@@ -236,22 +236,48 @@ export function createBibHoverTooltip(getBibContent: () => string) {
             const dom = document.createElement('div');
             dom.className = 'cm-tooltip-bib-preview';
             if (!foundEntry) {
-              dom.innerHTML = `
-                <div style="padding: 6px 10px; font-size: 11.5px; color: #f59e0b;">
-                  ⚠️ Citação [<strong>${keys.join(', ')}</strong>] não encontrada em references.bib
-                </div>`;
+              const warnBox = document.createElement('div');
+              warnBox.style.cssText = 'padding: 6px 10px; font-size: 11.5px; color: #f59e0b;';
+              warnBox.append('⚠️ Citação [');
+              const strong = document.createElement('strong');
+              strong.textContent = keys.join(', ');
+              warnBox.append(strong, '] não encontrada em references.bib');
+              dom.appendChild(warnBox);
             } else {
-              dom.innerHTML = `
-                <div style="font-weight: 700; color: #10b981; margin-bottom: 4px; display: flex; align-items: center; gap: 6px;">
-                  <span>📚</span> <span>${foundEntry.title || foundEntry.key}</span>
-                </div>
-                ${foundEntry.author ? `<div style="color: #94a3b8; font-size: 11.5px; margin-bottom: 3px;">✍️ <em>${foundEntry.author}</em></div>` : ''}
-                <div style="display: flex; gap: 8px; color: #64748b; font-size: 11px; flex-wrap: wrap;">
-                  ${foundEntry.journal ? `<span>🏛️ ${foundEntry.journal}</span>` : ''}
-                  ${foundEntry.year ? `<span>📅 ${foundEntry.year}</span>` : ''}
-                  <span>🏷️ [${foundEntry.key}]</span>
-                </div>
-              `;
+              const titleRow = document.createElement('div');
+              titleRow.style.cssText =
+                'font-weight: 700; color: #10b981; margin-bottom: 4px; display: flex; align-items: center; gap: 6px;';
+              const titleText = document.createElement('span');
+              titleText.textContent = foundEntry.title || foundEntry.key;
+              titleRow.append('📚 ', titleText);
+              dom.appendChild(titleRow);
+
+              if (foundEntry.author) {
+                const authorRow = document.createElement('div');
+                authorRow.style.cssText = 'color: #94a3b8; font-size: 11.5px; margin-bottom: 3px;';
+                const em = document.createElement('em');
+                em.textContent = foundEntry.author;
+                authorRow.append('✍️ ', em);
+                dom.appendChild(authorRow);
+              }
+
+              const metaRow = document.createElement('div');
+              metaRow.style.cssText =
+                'display: flex; gap: 8px; color: #64748b; font-size: 11px; flex-wrap: wrap;';
+              if (foundEntry.journal) {
+                const j = document.createElement('span');
+                j.textContent = `🏛️ ${foundEntry.journal}`;
+                metaRow.appendChild(j);
+              }
+              if (foundEntry.year) {
+                const y = document.createElement('span');
+                y.textContent = `📅 ${foundEntry.year}`;
+                metaRow.appendChild(y);
+              }
+              const k = document.createElement('span');
+              k.textContent = `🏷️ [${foundEntry.key}]`;
+              metaRow.appendChild(k);
+              dom.appendChild(metaRow);
             }
             return { dom };
           },

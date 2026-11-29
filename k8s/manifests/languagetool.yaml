@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: languagetool
+  namespace: default
+  labels:
+    app: languagetool
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: languagetool
+  template:
+    metadata:
+      labels:
+        app: languagetool
+    spec:
+      containers:
+        - name: languagetool
+          image: erikvl87/languagetool:latest
+          ports:
+            - containerPort: 8010
+              name: http
+          env:
+            - name: Java_Xms
+              value: "256m"
+            - name: Java_Xmx
+              value: "1536m"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 768Mi
+            limits:
+              cpu: 1000m
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /v2/languages
+              port: 8010
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /v2/languages
+              port: 8010
+            initialDelaySeconds: 40
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 6
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: languagetool
+  namespace: default
+  labels:
+    app: languagetool
+spec:
+  selector:
+    app: languagetool
+  ports:
+    - port: 8010
+      targetPort: 8010
+      name: http

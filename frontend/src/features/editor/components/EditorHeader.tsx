@@ -3,6 +3,7 @@ import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
+import { getTranslations } from '../../../utils/i18n';
 import { useCollabEditor } from '../context/CollabEditorContext';
 import { IdeNavbar } from './IdeNavbar';
 
@@ -24,19 +25,24 @@ export function EditorHeader() {
     isConnected,
     isOnline,
     isReviewer,
+    settings,
     setLayoutMode,
     setShowHistory,
     setShowReview,
+    setShowSettings,
     handleManualFlush,
     recompile,
     historyStatus,
     handleUndo,
     handleRedo,
+    handleOpenSearch,
   } = useCollabEditor();
+
+  const t = getTranslations(settings.uiLanguage).navbar;
 
   return (
     <Box sx={{ display: 'flex', alignItems: 'center', width: '100%' }}>
-      <Tooltip title="Voltar ao Painel de Artigos">
+      <Tooltip title={t.backToDashboard}>
         <IconButton
           onClick={() => navigate('/')}
           size="small"
@@ -71,6 +77,7 @@ export function EditorHeader() {
           isConnected={isConnected}
           isOnline={isOnline}
           isReviewer={isReviewer}
+          uiLanguage={settings.uiLanguage}
           onLayoutChange={setLayoutMode}
           onToggleHistory={() => setShowHistory((prev) => !prev)}
           onManualFlush={handleManualFlush}
@@ -81,6 +88,8 @@ export function EditorHeader() {
           redoCount={historyStatus.redoDepth}
           onUndo={handleUndo}
           onRedo={handleRedo}
+          onOpenSearch={handleOpenSearch}
+          onOpenSettings={() => setShowSettings(true)}
         />
       </Box>
     </Box>

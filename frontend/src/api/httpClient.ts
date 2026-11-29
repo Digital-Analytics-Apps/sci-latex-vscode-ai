@@ -3,6 +3,7 @@ import { API_BASE } from '../constants/api.constants';
 
 export const httpClient = axios.create({
   baseURL: API_BASE,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
   },

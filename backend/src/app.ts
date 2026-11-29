@@ -28,6 +28,7 @@ import { templatesRoutes } from './modules/templates/templates.routes';
 import { aiRoutes } from './modules/ai/ai.routes';
 import { adminRoutes } from './modules/admin/admin.routes';
 import { aiopsRoutes } from './modules/admin/aiops/aiops.routes';
+import { languageToolRoutes } from './modules/languagetool/languagetool.routes';
 import { metricsPlugin } from './infra/metrics/metrics.plugin';
 import { tracingPlugin } from './infra/tracing/tracing.plugin';
 export async function buildApp() {
@@ -147,9 +148,8 @@ export async function buildApp() {
   await app.register(adminRoutes, { prefix: '/admin' });
   await app.register(aiopsRoutes, { prefix: '/api/v1/admin/aiops' });
   await app.register(aiopsRoutes, { prefix: '/admin/aiops' });
-  // Fallback para LanguageTool
-  app.post('/api/v1/languagetool/check', async () => ({ matches: [] }));
-  app.post('/api/languagetool/check', async () => ({ matches: [] }));
+  await app.register(languageToolRoutes, { prefix: '/api/v1' });
+  await app.register(languageToolRoutes, { prefix: '/api' });
 
   // Rota de Health Check
   app.get(

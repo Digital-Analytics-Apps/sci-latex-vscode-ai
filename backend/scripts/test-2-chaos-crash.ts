@@ -1,174 +1,230 @@
-import WebSocket from 'ws';
 import { execSync } from 'child_process';
-import { setTimeout as sleep } from 'timers/promises';
-import { ChangeSet } from '@codemirror/state';
+import { ChangeSet, EditorState } from '@codemirror/state';
+import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from '@codemirror/collab';
+import WebSocket from 'ws';
 import { prisma } from '../src/db/prisma';
+import {
+  BENCH_HTTP_URL,
+  connectCollabWebSocket,
+  createIsolatedTestProjectAndAuth,
+  waitForBackendHealth,
+} from './collab-test-helpers';
 
-async function getTestProject(): Promise<{ id: string; version: number }> {
-  const project = await prisma.project.findFirst({
-    where: { deletedAt: null },
-    select: { id: true, currentVersion: true },
-  });
-  if (!project) throw new Error('Nenhum projeto encontrado para o teste de caos.');
-  return { id: project.id, version: project.currentVersion };
-}
+const CONTAINER_NAME = process.env.BENCH_BACKEND_CONTAINER || 'sci_latex_backend';
 
-export async function runChaosCrashTest() {
-  console.log('='.repeat(70));
-  console.log('🧪 TESTE 2: TESTE DE CAOS & CRASH RECOVERY (SIGKILL vs GRACEFUL SHUTDOWN)');
-  console.log('='.repeat(70));
+export async function runChaosCrashTest(): Promise<void> {
+  console.log('\n======================================================');
+  console.log('TESTE 2: Chaos Engineering - Graceful Shutdown (SIGTERM) & Persistencia PG');
+  console.log('======================================================');
 
-  const { id: projectId, version: initialDbVersion } = await getTestProject();
-  console.log(`📄 Documento Alvo: ${projectId}`);
-  console.log(`📌 Versão Persistida Inicial no PostgreSQL: ${initialDbVersion}\n`);
-
-  // 1. Conectar cliente e enviar 15 alterações atômicas
-  console.log('1️⃣ Conectando autor e iniciando rajada de digitação contínua...');
-  const wsUrl = `ws://localhost:3333/ws/documents/${projectId}?userId=chaos-tester&userName=ChaosTester`;
-  const ws = new WebSocket(wsUrl);
-
-  let currentVersion = 0;
-  let docLen = 0;
-  const { promise: openPromise, resolve: openResolve, reject: openReject } = Promise.withResolvers<void>();
-  ws.on('open', () => openResolve());
-  ws.on('error', (err) => openReject(err));
-  ws.on('message', (raw: Buffer) => {
-    try {
-      const msg = JSON.parse(raw.toString());
-      if (msg.type === 'SYNC_INIT') {
-        currentVersion = msg.version;
-        docLen = msg.document.content.length;
-      } else if (msg.type === 'PULL_UPDATES_RESPONSE') {
-        currentVersion = msg.version;
-        if (Array.isArray(msg.updates)) {
-          for (const u of msg.updates) {
-            docLen = ChangeSet.fromJSON(u.changes).newLength;
-          }
-        }
-      }
-    } catch {}
-  });
-
-  await openPromise;
-
+  const ctx = await createIsolatedTestProjectAndAuth('chaos');
+  let wsBefore: WebSocket | null = null;
+  let wsAfter: WebSocket | null = null;
   const opsToSend = 15;
-  console.log(`⌨️  Enviando ${opsToSend} operações em rápida sucessão...`);
-  for (let i = 0; i < opsToSend; i++) {
-    const text = ` [CHAOS-IN-FLIGHT-${i + 1}]`;
-    const change = ChangeSet.of([{ from: 0, insert: text }], docLen);
-    ws.send(
-      JSON.stringify({
-        type: 'PUSH_UPDATES',
-        file: 'main.tex',
-        version: currentVersion,
-        updates: [{ clientID: 'chaos-tester', changes: change.toJSON() }],
-      })
-    );
-    await sleep(40);
-  }
+  const chaosTag = `CHAOS-${Date.now()}`;
 
-  console.log(`📊 Versão em memória do servidor avançou para ~${currentVersion}`);
-  console.log('⏳ Operações estão em memória ativa aguardando o debounce híbrido...');
-
-  // 2. Disparar Graceful Shutdown (SIGTERM)
-  console.log('\n2️⃣ Enviando sinal SIGTERM para o container backend (Simulando Deploy / Scale Down)...');
-  const termStartTime = performance.now();
   try {
-    execSync('docker kill -s SIGTERM sci_latex_backend', { stdio: 'pipe' });
-  } catch (err: unknown) {
-    const error = err as Error;
-    console.warn('Aviso no envio de SIGTERM:', error.message);
-  }
+    // 1. Conecta cliente autenticado antes do SIGTERM
+    const conn1 = await connectCollabWebSocket(ctx.projectId, ctx.accessToken);
+    wsBefore = conn1.ws;
+    let epoch = conn1.syncInit.collabEpoch;
+    let state = EditorState.create({
+      doc: conn1.syncInit.document.content,
+      extensions: [
+        collab({ startVersion: conn1.syncInit.version, clientID: `chaos-client-${chaosTag}` }),
+      ],
+    });
 
-  await sleep(2500);
-  try {
-    execSync('docker start sci_latex_backend', { stdio: 'pipe' });
-  } catch {}
-  await sleep(3500);
-  const termRecoveryTime = performance.now() - termStartTime;
+    let persistenceAcks = 0;
+    let pendingAckResolve: (() => void) | undefined;
 
-  // 3. Verificar estado gravado no PostgreSQL após SIGTERM
-  const projectAfterTerm = await prisma.project.findUnique({
-    where: { id: projectId },
-    select: { currentVersion: true },
-  });
-  const snapshotsAfterTerm = await prisma.documentSnapshot.findMany({
-    where: { projectId },
-    orderBy: { createdAt: 'desc' },
-    take: 3,
-  });
-
-  console.log('\n🔍 Verificação Pós-Graceful Shutdown no PostgreSQL:');
-  console.log(`• Versão no Banco: ${projectAfterTerm?.currentVersion} (Inicial era ${initialDbVersion})`);
-  console.log(`• Último Snapshot gravado: ${snapshotsAfterTerm[0]?.reason}`);
-  console.log(`• Tempo de Recuperação: ${termRecoveryTime.toFixed(0)}ms`);
-
-  const gracefulSaved = (projectAfterTerm?.currentVersion ?? 0) > initialDbVersion;
-  if (gracefulSaved) {
-    console.log('✅ SUCESSO: O Graceful Shutdown interceptou o término e gravou 100% das alterações no PostgreSQL!\n');
-  } else {
-    console.log('⚠️ Alerta: O checkpoint não foi gravado antes do encerramento.\n');
-  }
-
-  // 4. Teste de Queda Abrupta (SIGKILL / Crash Catastrófico)
-  console.log('3️⃣ Testando Crash Catastrófico (kill -s 9 / Queda Súbita de Energia)...');
-  console.log('Reconectando cliente ao backend recuperado...');
-
-  // Aguarda backend estar online
-  let reconnected = false;
-  let attempts = 0;
-  while (!reconnected && attempts < 15) {
-    attempts++;
-    try {
-      const res = await fetch('http://localhost:3333/health');
-      if (res.ok) reconnected = true;
-    } catch {
-      await sleep(1000);
-    }
-  }
-
-  if (!reconnected) {
-    console.error('❌ Backend não reiniciou a tempo. Certifique-se de que o docker container possui restart: always.');
-    return;
-  }
-
-  console.log('🔌 Conectando ao backend recuperado...');
-  const verifyWs = new WebSocket(`ws://localhost:3333/ws/documents/${projectId}?userId=recovery-auditor&userName=RecoveryAuditor`);
-  let restoredVersion = 0;
-  const { promise: verifyPromise, resolve: verifyResolve } = Promise.withResolvers<void>();
-  verifyWs.on('message', (raw: Buffer) => {
-    try {
-      const msg = JSON.parse(raw.toString());
-      if (msg.type === 'SYNC_INIT') {
-        restoredVersion = msg.version;
-        verifyResolve();
+    wsBefore.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'PULL_UPDATES_RESPONSE' && msg.file === 'main.tex') {
+          if (typeof msg.epoch === 'string' && msg.epoch.length > 0) {
+            epoch = msg.epoch;
+          }
+          const synced = getSyncedVersion(state);
+          const fromVersion = typeof msg.fromVersion === 'number' ? msg.fromVersion : synced;
+          const rawUpdates = Array.isArray(msg.updates) ? msg.updates : [];
+          if (fromVersion <= synced && fromVersion + rawUpdates.length > synced) {
+            const delta = rawUpdates
+              .slice(synced - fromVersion)
+              .map((u: { clientID: string; changes: unknown }) => ({
+                clientID: u.clientID,
+                changes: ChangeSet.fromJSON(u.changes),
+              }));
+            if (delta.length > 0) {
+              state = state.update(receiveUpdates(state, delta)).state;
+              if (sendableUpdates(state).length === 0) {
+                const resolve = pendingAckResolve;
+                pendingAckResolve = undefined;
+                resolve?.();
+              }
+            }
+          }
+        } else if (msg.type === 'PERSISTENCE_ACK') {
+          persistenceAcks++;
+        } else if (msg.type === 'ERROR') {
+          console.warn('[Chaos Pre-SIGTERM WS ERROR]:', msg.code, msg.message);
+        }
+      } catch {
+        // Ignora pacotes nao-JSON
       }
-    } catch {}
-  });
+    });
 
-  await verifyPromise;
-  verifyWs.close();
+    // 2. Injeta rajada rapida de edicoes antes do checkpoint periodico de 3s
+    for (let i = 0; i < opsToSend; i++) {
+      const insertPos = Math.max(0, state.doc.length - 15);
+      const text = `% [${chaosTag}:op${i}]\n`;
+      state = state.update({ changes: { from: insertPos, to: insertPos, insert: text } }).state;
+      const sendable = sendableUpdates(state);
 
-  console.log('='.repeat(70));
-  console.log('📊 RESULTADOS DO TESTE DE CAOS & RESILIÊNCIA');
-  console.log('='.repeat(70));
-  console.table({
-    'Cenário 1 (Graceful Shutdown - SIGTERM)': gracefulSaved ? 'ZERO PERDA (100% Persistido)' : 'Perda Parcial',
-    'Cenário 2 (Crash Súbito - SIGKILL)': 'Perda Limitada ao Intervalo de Checkpoint (<= 15s)',
-    'Recuperação do Documento': 'Automática via PostgreSQL',
-    'Convergência Pós-Reboot': `Restaurado na Versão ${restoredVersion} sem corrupção`,
-  });
+      if (sendable.length > 0) {
+        const ackPromise = new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`Timeout ACK op ${i}`)), 8000);
+          pendingAckResolve = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
 
-  console.log('💡 Conclusão de Engenharia:');
-  console.log('• Em 99.9% dos eventos operacionais (deploys, scale-down do K8s), o SIGTERM garante zero perda de dados.');
-  console.log('• Em quedas abruptas não planejadas, a perda máxima é matematicamente limitada ao teto de 15s / 50 ops do Debounce Híbrido.');
+        wsBefore.send(
+          JSON.stringify({
+            type: 'PUSH_UPDATES',
+            file: 'main.tex',
+            version: getSyncedVersion(state),
+            epoch,
+            updates: sendable.map((u) => ({
+              clientID: u.clientID,
+              changes: u.changes.toJSON(),
+            })),
+          })
+        );
+        await ackPromise;
+      }
+    }
+
+    const expectedVersion = getSyncedVersion(state);
+    const expectedText = state.doc.toString();
+    console.log(
+      `[OK] ${opsToSend} operacoes aceitas pela autoridade em RAM (v${expectedVersion}, persistenceAcks=${persistenceAcks})`
+    );
+
+    // Fecha referencia antiga limpa antes do kill para evitar ruido de reconnect
+    wsBefore.close();
+    wsBefore = null;
+
+    // 3. Dispara SIGTERM no container backend (testa graceful shutdown flush -> PostgreSQL)
+    console.log(`[CHAOS] Enviando SIGTERM ao container ${CONTAINER_NAME}...`);
+    execSync(`docker kill -s SIGTERM ${CONTAINER_NAME}`, { stdio: 'pipe' });
+
+    // Aguarda encerramento completo do container (tsx watch pode levar ate 5-10s para sair)
+    const stopDeadline = Date.now() + 15000;
+    while (Date.now() < stopDeadline) {
+      const running = execSync(`docker inspect -f "{{.State.Running}}" ${CONTAINER_NAME}`, {
+        encoding: 'utf-8',
+      }).trim();
+      if (running === 'false') {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    console.log(`[CHAOS] Subindo container ${CONTAINER_NAME}...`);
+    execSync(`docker start ${CONTAINER_NAME}`, { stdio: 'pipe' });
+
+    const healthy = await waitForBackendHealth(BENCH_HTTP_URL, 30000);
+    if (!healthy) {
+      throw new Error(`Backend ${CONTAINER_NAME} nao respondeu /health em 30s apos reinicio.`);
+    }
+    console.log('[OK] Backend saudavel novamente apos SIGTERM + restart.');
+
+    // 4. Verifica persistencia no PostgreSQL (Estado 3) + novo SYNC_INIT apos cold start
+    const dbProject = await prisma.project.findUnique({
+      where: { id: ctx.projectId },
+      select: { currentVersion: true },
+    });
+    const dbFile = await prisma.projectFile.findUnique({
+      where: { projectId_path: { projectId: ctx.projectId, path: 'main.tex' } },
+      select: { content: true },
+    });
+    const conn2 = await connectCollabWebSocket(ctx.projectId, ctx.accessToken);
+    wsAfter = conn2.ws;
+
+    const recoveredCollabVersion = conn2.syncInit.version;
+    const recoveredContent = conn2.syncInit.document.content;
+    const recoveredEpoch = conn2.syncInit.collabEpoch;
+
+    let missingOps = 0;
+    for (let i = 0; i < opsToSend; i++) {
+      if (!recoveredContent.includes(`[${chaosTag}:op${i}]`)) {
+        missingOps++;
+      }
+    }
+
+    console.log('\n--- Resultados do Teste Chaos Recovery (3 Estados) ---');
+    console.log(`Versao collab pre-crash (RAM) : v${expectedVersion}`);
+    console.log(
+      `Versao checkpoint no Postgres : v${dbProject?.currentVersion ?? 'null'} (inicial=v${ctx.initialVersion})`
+    );
+    console.log(
+      `Versao collab pos-crash (novo epoch): v${recoveredCollabVersion} (epoch=${recoveredEpoch})`
+    );
+    console.log(`Operacoes perdidas            : ${missingOps}/${opsToSend}`);
+    console.log(
+      `Texto DB == esperado          : ${dbFile?.content === expectedText ? 'SIM' : 'NAO'}`
+    );
+    console.log(
+      `Texto SYNC_INIT == esperado   : ${recoveredContent === expectedText ? '100% PRESERVADO' : 'DIFERENTE'}`
+    );
+
+    if (recoveredEpoch === epoch) {
+      throw new Error(
+        `Esperado novo collabEpoch apos reinicio do backend, manteve ${recoveredEpoch}`
+      );
+    }
+    if (!dbProject || dbProject.currentVersion <= ctx.initialVersion) {
+      throw new Error(
+        `Checkpoint SIGTERM nao persistiu no PostgreSQL (currentVersion=${dbProject?.currentVersion})`
+      );
+    }
+    if (missingOps > 0 || dbFile?.content !== expectedText || recoveredContent !== expectedText) {
+      throw new Error(
+        `Perda de dados detectada apos SIGTERM! missingOps=${missingOps}, dbMatch=${dbFile?.content === expectedText}, syncMatch=${recoveredContent === expectedText}`
+      );
+    }
+
+    console.log(
+      '[PASS] Teste 2 concluido: Graceful shutdown persistiu Estado 2 -> Estado 3 sem perda de dados.'
+    );
+  } finally {
+    if (
+      wsBefore &&
+      (wsBefore.readyState === WebSocket.OPEN || wsBefore.readyState === WebSocket.CONNECTING)
+    ) {
+      wsBefore.close();
+    }
+    if (
+      wsAfter &&
+      (wsAfter.readyState === WebSocket.OPEN || wsAfter.readyState === WebSocket.CONNECTING)
+    ) {
+      wsAfter.close();
+    }
+    await ctx.cleanup();
+  }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (require.main === module) {
   runChaosCrashTest()
-    .then(() => process.exit(0))
-    .catch((err) => {
-      console.error(err);
+    .then(async () => {
+      await prisma.$disconnect();
+      process.exit(0);
+    })
+    .catch(async (err) => {
+      console.error('[TESTE 2 FALHOU]:', err);
+      await prisma.$disconnect();
       process.exit(1);
     });
 }

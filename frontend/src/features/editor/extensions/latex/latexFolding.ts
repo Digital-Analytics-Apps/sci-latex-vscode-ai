@@ -4,14 +4,16 @@ import { foldService } from '@codemirror/language';
 export const latexFoldService = foldService.of((state, lineStart) => {
   const line = state.doc.lineAt(lineStart);
   const text = line.text;
+  if (/^\s*%/.test(text)) return null;
 
   // 1. Fold de ambientes \begin{env} ... \end{env}
   const beginMatch = text.match(/\\begin\{([a-zA-Z0-9*]+)\}/);
-  if (beginMatch) {
+  if (beginMatch && !text.includes(`\\end{${beginMatch[1]}}`)) {
     const env = beginMatch[1];
     let depth = 1;
     for (let i = line.number + 1; i <= state.doc.lines; i++) {
       const nextLine = state.doc.line(i);
+      if (/^\s*%/.test(nextLine.text)) continue;
       if (nextLine.text.includes(`\\begin{${env}}`)) depth++;
       if (nextLine.text.includes(`\\end{${env}}`)) {
         depth--;
@@ -26,6 +28,7 @@ export const latexFoldService = foldService.of((state, lineStart) => {
   if (/\\(section|chapter|subsection|subsubsection)\{/.test(text)) {
     for (let i = line.number + 1; i <= state.doc.lines; i++) {
       const nextLine = state.doc.line(i);
+      if (/^\s*%/.test(nextLine.text)) continue;
       if (
         /\\(section|chapter|subsection|subsubsection)\{/.test(nextLine.text) ||
         nextLine.text.includes('\\end{document}')

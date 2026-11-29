@@ -8,30 +8,39 @@ import {
   useRef,
   useState,
 } from 'react';
+import { useSelector } from 'react-redux';
+import { useProjectDetails } from '../../../hooks/useProjectQueries';
+import type { RootState } from '../../../store';
+import { DEFAULT_SETTINGS, EditorSettings } from '../../../types/settings';
+import { CollabUpdatesBatch, ResyncFileOptions } from '../components/CodeMirrorEditor';
+import { EditorTab } from '../components/EditorTabBar';
+import { ProjectFile } from '../components/FileTreeSidebar';
+import { HistoryStatus } from '../extensions/history/historyExtension';
+import { useCollabWebSocket } from '../hooks/useCollabWebSocket';
+import { useDocumentHistoryQuery } from '../hooks/useDocumentHistoryQuery';
+import { useFlushDocumentMutation } from '../hooks/useFlushDocumentMutation';
+import { useLatexCompiler } from '../hooks/useLatexCompiler';
+import { EditorService } from '../services/editor.service';
 import {
   Collaborator,
   CollabUpdateJSON,
   DeltaOperation,
   DocumentData,
   DocumentSnapshot,
+  PersistenceAckPayload,
   RemoteCursor,
   ReviewComment,
   SaveStatus,
   SnapshotRestoredPayload,
 } from '../types/collab.types';
-import { EditorTab } from '../components/EditorTabBar';
-import { ProjectFile } from '../components/FileTreeSidebar';
-import { DEFAULT_SETTINGS, EditorSettings } from '../../../types/settings';
-import { useCollabWebSocket } from '../hooks/useCollabWebSocket';
-import { useLatexCompiler } from '../hooks/useLatexCompiler';
-import { useDocumentHistoryQuery } from '../hooks/useDocumentHistoryQuery';
-import { useFlushDocumentMutation } from '../hooks/useFlushDocumentMutation';
-import { EditorService } from '../services/editor.service';
-import { editorStateCache } from '../services/editorStateCache';
-import { HistoryStatus } from '../extensions/history/historyExtension';
-import { useSelector } from 'react-redux';
-import type { RootState } from '../../../store';
-import { useProjectDetails } from '../../../hooks/useProjectQueries';
+
+export interface EditorActionsHandle {
+  undo: () => boolean;
+  redo: () => boolean;
+  openSearch: () => boolean;
+  insertSnippet: (snippet: string) => boolean;
+  getSyncedVersions: () => Record<string, number>;
+}
 
 export interface CollabEditorContextValue {
   documentId: string;
@@ -63,6 +72,8 @@ export interface CollabEditorContextValue {
   setShowHistory: (show: boolean | ((prev: boolean) => boolean)) => void;
   showReview: boolean;
   setShowReview: (show: boolean | ((prev: boolean) => boolean)) => void;
+  showSettings: boolean;
+  setShowSettings: (show: boolean | ((prev: boolean) => boolean)) => void;
   comments: ReviewComment[];
   activeCommentId: string | null;
   setActiveCommentId: (id: string | null) => void;
@@ -71,38 +82,26 @@ export interface CollabEditorContextValue {
   setHistoryStatus: (status: HistoryStatus) => void;
   handleUndo: () => void;
   handleRedo: () => void;
-  registerEditorActions: (actions: { undo: () => boolean; redo: () => boolean } | null) => void;
-  // Compiler
+  handleOpenSearch: () => void;
+  registerEditorActions: (actions: EditorActionsHandle | null) => void;
   pdfBlobUrl: string | null;
   isCompiling: boolean;
   compileError: string | null;
   lastCompiledAt: string | null;
   recompile: () => Promise<void>;
-  // CodeMirror Collab Integration
   collabVersion: number;
-  incomingCollabUpdates: {
-    file: string;
-    version: number;
-    updates: CollabUpdateJSON[];
-    timestamp: number;
-  } | null;
-  incomingRemoteDelta: {
-    file: string;
-    operation: DeltaOperation;
-    timestamp: number;
-  } | null;
-  handlePushCollabUpdates: (file: string, version: number, updates: CollabUpdateJSON[]) => void;
+  collabEpoch?: string;
+  handlePushCollabUpdates: (
+    file: string,
+    version: number,
+    updates: CollabUpdateJSON[],
+    epoch?: string
+  ) => boolean;
+  handlePullUpdates: (file: string, version: number, epoch?: string) => boolean;
   handleDocContentChange: (content: string) => void;
-  // Handlers
-  handleApplyLocalDelta: (delta: Omit<DeltaOperation, 'userId' | 'userName' | 'timestamp'>) => void;
-  handleSecondaryDelta: (delta: {
-    type: 'insert' | 'delete';
-    position: number;
-    text?: string;
-    length?: number;
-  }) => void;
   handleCursorMove: (position: number, selectionStart?: number, selectionEnd?: number) => void;
   handleManualFlush: () => Promise<void>;
+  handleRestoreSnapshot: (snapshotId: string) => void;
   handleOpenFile: (file: ProjectFile) => Promise<void>;
   handleCloseTab: (fileName: string) => void;
   handleInsertSnippet: (snippet: string) => void;
@@ -113,10 +112,12 @@ export interface CollabEditorContextValue {
   handleReplyComment: (commentId: string, content: string) => void;
   handleResolveComment: (commentId: string, status: 'open' | 'resolved') => void;
   handleDeleteComment: (commentId: string) => void;
-  registerRemoteDeltaListener: (
-    listener: ((op: DeltaOperation, file: string) => void) | null
+  registerCollabUpdatesListener: (listener: ((batch: CollabUpdatesBatch) => void) | null) => void;
+  registerResyncListener: (
+    listener:
+      ((file: string, content: string, version: number, options?: ResyncFileOptions) => void) | null
   ) => void;
-  registerReconcileListener: (listener: ((file: string, content: string) => void) | null) => void;
+  handleBackgroundFileContentChange: (file: string, content: string) => void;
   requestReconcile: (file?: string) => void;
 }
 
@@ -138,7 +139,6 @@ export interface CollabEditorProviderProps {
 export function CollabEditorProvider({ documentId, children }: CollabEditorProviderProps) {
   const currentUser = useSelector((state: RootState) => state.auth.user);
 
-  // Identificação canônica do autor autenticado (sem necessidade de apelido manual)
   const userId = useMemo(() => {
     if (currentUser?.id) return currentUser.id;
     let id = localStorage.getItem('collab_userid');
@@ -168,10 +168,7 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     canUndoSelection: false,
     canRedoSelection: false,
   });
-  const editorActionsRef = useRef<{
-    undo: () => boolean;
-    redo: () => boolean;
-  } | null>(null);
+  const editorActionsRef = useRef<EditorActionsHandle | null>(null);
 
   const handleUndo = useCallback(() => {
     editorActionsRef.current?.undo();
@@ -181,12 +178,14 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     editorActionsRef.current?.redo();
   }, []);
 
-  const registerEditorActions = useCallback(
-    (actions: { undo: () => boolean; redo: () => boolean } | null) => {
-      editorActionsRef.current = actions;
-    },
-    []
-  );
+  const handleOpenSearch = useCallback(() => {
+    editorActionsRef.current?.openSearch();
+  }, []);
+
+  const registerEditorActions = useCallback((actions: EditorActionsHandle | null) => {
+    editorActionsRef.current = actions;
+  }, []);
+
   const { data: projectDetails } = useProjectDetails(documentId);
 
   const isReviewer = useMemo(() => {
@@ -201,41 +200,30 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     return false;
   }, [currentUser, projectDetails]);
 
-  // Queries e Mutations do TanStack Query
   const { data: historyData } = useDocumentHistoryQuery(documentId);
   const flushMutation = useFlushDocumentMutation(documentId);
   const isFlushing = flushMutation.isPending;
 
-  // Arquivos e Abas
   const [activeFile, setActiveFile] = useState<string>('');
+  const activeFileRef = useRef<string>(activeFile);
+  activeFileRef.current = activeFile;
   const [openTabs, setOpenTabs] = useState<EditorTab[]>([]);
   const [fileContents, setFileContents] = useState<Record<string, string>>({});
   const fileContentsRef = useRef<Record<string, string>>({});
-  const [secondarySaveStatus, setSecondarySaveStatus] = useState<Record<string, SaveStatus>>({});
-  const fileSaveDebounceRef = useRef<Record<string, number>>({});
+  const [secondarySaveStatus] = useState<Record<string, SaveStatus>>({});
   const [collabVersion, setCollabVersion] = useState<number>(0);
+  const [collabEpoch, setCollabEpoch] = useState<string | undefined>(undefined);
+  const collabEpochRef = useRef<string | undefined>(undefined);
   const [fileCollabVersions, setFileCollabVersions] = useState<Record<string, number>>({});
   const [isSynced, setIsSynced] = useState<boolean>(false);
-  const [incomingCollabUpdates, setIncomingCollabUpdates] = useState<{
-    file: string;
-    version: number;
-    updates: CollabUpdateJSON[];
-    timestamp: number;
-  } | null>(null);
-  const [incomingRemoteDelta, setIncomingRemoteDelta] = useState<{
-    file: string;
-    operation: DeltaOperation;
-    timestamp: number;
-  } | null>(null);
 
-  // Layout e Painéis
   const [layoutMode, setLayoutMode] = useState<'split' | 'editor' | 'pdf'>('split');
   const [showHistory, setShowHistory] = useState<boolean>(false);
   const [showReview, setShowReview] = useState<boolean>(false);
+  const [showSettings, setShowSettings] = useState<boolean>(false);
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
 
-  // Configurações
   const [settings, setSettings] = useState<EditorSettings>(() => {
     try {
       const saved = localStorage.getItem('sci_latex_editor_settings');
@@ -246,7 +234,7 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     return DEFAULT_SETTINGS;
   });
 
-  const updateSettings = (newSettings: Partial<EditorSettings>) => {
+  const updateSettings = useCallback((newSettings: Partial<EditorSettings>) => {
     setSettings((prev) => {
       const updated = { ...prev, ...newSettings };
       try {
@@ -256,13 +244,11 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
       }
       return updated;
     });
-  };
+  }, []);
 
-  // Compilador TeX Live
   const { pdfBlobUrl, isCompiling, compileError, lastCompiledAt, recompile } =
     useLatexCompiler(documentId);
 
-  // Sincroniza abas e arquivo ativo quando o mainEntryPath do documento chega
   useEffect(() => {
     documentDataRef.current = documentData;
     if (documentData?.mainEntryPath) {
@@ -278,7 +264,6 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     }
   }, [documentData]);
 
-  // Sincroniza histórico inicial quando os dados do TanStack Query chegam
   useEffect(() => {
     if (historyData) {
       if (historyData.snapshots) setSnapshots(historyData.snapshots);
@@ -286,83 +271,55 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     }
   }, [historyData]);
 
-  // Listeners diretos registrados pelo CodeMirror para eliminar batching assíncrono do React
-  const remoteDeltaListenerRef = useRef<((op: DeltaOperation, file: string) => void) | null>(null);
-  const registerRemoteDeltaListener = useCallback(
-    (listener: ((op: DeltaOperation, file: string) => void) | null) => {
-      remoteDeltaListenerRef.current = listener;
+  const collabUpdatesListenerRef = useRef<((batch: CollabUpdatesBatch) => void) | null>(null);
+  const registerCollabUpdatesListener = useCallback(
+    (listener: ((batch: CollabUpdatesBatch) => void) | null) => {
+      collabUpdatesListenerRef.current = listener;
     },
     []
   );
 
-  const reconcileListenerRef = useRef<((file: string, content: string) => void) | null>(null);
-  const registerReconcileListener = useCallback(
-    (listener: ((file: string, content: string) => void) | null) => {
-      reconcileListenerRef.current = listener;
+  const resyncListenerRef = useRef<
+    ((file: string, content: string, version: number, options?: ResyncFileOptions) => void) | null
+  >(null);
+  const registerResyncListener = useCallback(
+    (
+      listener:
+        | ((file: string, content: string, version: number, options?: ResyncFileOptions) => void)
+        | null
+    ) => {
+      resyncListenerRef.current = listener;
     },
     []
   );
 
-  // Handlers de WebSocket
-  const handleRemoteDelta = useCallback(
-    (op: DeltaOperation, targetFile: string, _version: number) => {
-      // 1. Aplicação imediata e síncrona no CodeMirror ativo (zero atraso e zero perda de deltas)
-      remoteDeltaListenerRef.current?.(op, targetFile);
-
-      setIncomingRemoteDelta({
-        file: targetFile,
-        operation: op,
-        timestamp: Date.now(),
-      });
-
-      const rootPath = documentDataRef.current?.mainEntryPath || 'main.tex';
-      if (targetFile === rootPath) {
-        setDocumentData((prev) => {
-          if (!prev) return prev;
-          let content = prev.content;
-          const pos = Math.max(0, Math.min(op.position, content.length));
-          if (op.type === 'insert' && op.text !== undefined) {
-            content = content.slice(0, pos) + op.text + content.slice(pos);
-          } else if (op.type === 'delete' && op.length !== undefined) {
-            content = content.slice(0, pos) + content.slice(pos + op.length);
-          }
-          return { ...prev, content };
-        });
-      } else {
-        const current = fileContentsRef.current[targetFile] ?? '';
-        let updated = current;
-        const pos = Math.max(0, Math.min(op.position, current.length));
-        if (op.type === 'insert' && op.text !== undefined) {
-          updated = current.slice(0, pos) + op.text + current.slice(pos);
-        } else if (op.type === 'delete' && op.length !== undefined) {
-          updated = current.slice(0, pos) + current.slice(pos + op.length);
-        }
-        fileContentsRef.current[targetFile] = updated;
-        setFileContents((prev) => ({ ...prev, [targetFile]: updated }));
-      }
-
-      setOperations((prev) => [op, ...prev.slice(0, 49)]);
-    },
-    []
-  );
+  const pullUpdatesRef = useRef<
+    ((file: string, version: number, epoch?: string) => boolean) | null
+  >(null);
+  const requestReconcileRef = useRef<((file?: string) => void) | null>(null);
 
   const handleSyncInit = useCallback(
     (
       doc: DocumentData,
       _collabs: Collaborator[],
-      initialComments?: ReviewComment[],
-      initCollabVersion?: number,
+      initialComments: ReviewComment[] | undefined,
+      initCollabVersion: number,
+      initCollabEpoch: string,
       initFileVersions?: Record<string, number>
     ) => {
+      const prevEpoch = collabEpochRef.current;
       const isReconnecting = Boolean(documentDataRef.current);
+
       documentDataRef.current = doc;
+      collabEpochRef.current = initCollabEpoch;
+      setCollabEpoch(initCollabEpoch);
       setDocumentData(doc);
       if (initialComments) setComments(initialComments);
+
       const rootPath = doc.mainEntryPath || 'main.tex';
-      const ver = typeof initCollabVersion === 'number' ? initCollabVersion : doc.version;
-      setCollabVersion(ver);
+      setCollabVersion(initCollabVersion);
       setFileCollabVersions({
-        [rootPath]: ver,
+        [rootPath]: initCollabVersion,
         ...(initFileVersions || {}),
       });
       setActiveFile((prev) => (prev && prev !== 'main.tex' ? prev : rootPath));
@@ -375,45 +332,123 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
       });
       setIsSynced(true);
 
-      // Se for reconexão do editor, garante que o CodeMirror sincronize o documento canônico
       if (isReconnecting) {
-        reconcileListenerRef.current?.(rootPath, doc.content);
+        if (prevEpoch && prevEpoch === initCollabEpoch) {
+          // Mesma sessão em memória no servidor: busca apenas updates perdidos durante a queda
+          const localVersions = editorActionsRef.current?.getSyncedVersions() || {
+            [rootPath]: initCollabVersion,
+          };
+          for (const [filePath, ver] of Object.entries(localVersions)) {
+            pullUpdatesRef.current?.(filePath, ver, initCollabEpoch);
+          }
+        } else {
+          // Servidor reiniciou ou evictou o doc (nova época): limpa estados antigos preservando unconfirmed
+          const currentActive = activeFileRef.current || rootPath;
+          resyncListenerRef.current?.(rootPath, doc.content, initCollabVersion, {
+            clearAll: true,
+            preserveUnconfirmed: true,
+          });
+          if (currentActive !== rootPath) {
+            // Se a aba ativa é secundária, solicita conteúdo/versão canônicos desse arquivo
+            requestReconcileRef.current?.(currentActive);
+          }
+        }
       }
     },
     []
   );
+
   const handleRemoteCollabUpdates = useCallback(
-    (targetFile: string, version: number, updates: CollabUpdateJSON[]) => {
-      setIncomingCollabUpdates({
+    (
+      targetFile: string,
+      fromVersion: number,
+      version: number,
+      epoch: string,
+      updates: CollabUpdateJSON[],
+      status?: 'pending_debounce' | 'synced'
+    ) => {
+      collabUpdatesListenerRef.current?.({
         file: targetFile,
+        fromVersion,
         version,
+        epoch,
         updates,
-        timestamp: Date.now(),
       });
+
+      if (status === 'pending_debounce') {
+        setSaveStatus('pending_debounce');
+      }
+
       setFileCollabVersions((prev) => ({ ...prev, [targetFile]: version }));
-      const rootPath = documentData?.mainEntryPath || 'main.tex';
+      const rootPath = documentDataRef.current?.mainEntryPath || 'main.tex';
       if (targetFile === rootPath) {
         setCollabVersion(version);
-      } else {
-        editorStateCache.removeFileState(targetFile);
+      } else if (!targetFile.endsWith('.bib')) {
+        // Se arquivo secundário foi alterado remotamente e não está em memória no editor,
+        // limpa cache de texto para forçar leitura fresca ao abrir a aba
         delete fileContentsRef.current[targetFile];
+        setFileContents((prev) => {
+          if (!(targetFile in prev)) return prev;
+          const next = { ...prev };
+          delete next[targetFile];
+          return next;
+        });
       }
     },
-    [documentData?.mainEntryPath]
+    []
   );
 
-  const handleReconcileSync = useCallback((file: string, content: string, version: number) => {
-    const rootPath = documentDataRef.current?.mainEntryPath || 'main.tex';
-    if (file === rootPath) {
-      setDocumentData((prev) => (prev ? { ...prev, content, version } : prev));
-      setCollabVersion(version);
-    } else {
-      fileContentsRef.current[file] = content;
-      setFileContents((prev) => ({ ...prev, [file]: content }));
-    }
-    setSaveStatus('synced');
-    reconcileListenerRef.current?.(file, content);
-  }, []);
+  const handleResyncRequired = useCallback(
+    (targetFile: string, content: string, version: number, epoch: string) => {
+      collabEpochRef.current = epoch;
+      setCollabEpoch(epoch);
+      const rootPath = documentDataRef.current?.mainEntryPath || 'main.tex';
+      if (targetFile === rootPath) {
+        setDocumentData((prev) => (prev ? { ...prev, content } : prev));
+        setCollabVersion(version);
+      } else {
+        fileContentsRef.current[targetFile] = content;
+        setFileContents((prev) => ({ ...prev, [targetFile]: content }));
+        setFileCollabVersions((prev) => ({ ...prev, [targetFile]: version }));
+      }
+      resyncListenerRef.current?.(targetFile, content, version, {
+        clearAll: false,
+        preserveUnconfirmed: true,
+      });
+    },
+    []
+  );
+
+  const handleReconcileSync = useCallback(
+    (file: string, content: string, version: number, epoch?: string) => {
+      if (epoch) {
+        collabEpochRef.current = epoch;
+        setCollabEpoch(epoch);
+      }
+      const rootPath = documentDataRef.current?.mainEntryPath || 'main.tex';
+      if (file === rootPath) {
+        setDocumentData((prev) => (prev ? { ...prev, content } : prev));
+        setCollabVersion(version);
+      } else {
+        fileContentsRef.current[file] = content;
+        setFileContents((prev) => ({ ...prev, [file]: content }));
+        setFileCollabVersions((prev) => ({ ...prev, [file]: version }));
+      }
+      setSaveStatus('synced');
+      resyncListenerRef.current?.(file, content, version, {
+        clearAll: false,
+        preserveUnconfirmed: true,
+      });
+    },
+    []
+  );
+
+  const handleFileContentUpdated = useCallback(
+    (file: string, content: string, version: number, epoch: string) => {
+      handleResyncRequired(file, content, version, epoch);
+    },
+    [handleResyncRequired]
+  );
 
   const handleSnapshotSaved = useCallback((snapshot: DocumentSnapshot, time: string) => {
     setSnapshots((prev) => [snapshot, ...prev]);
@@ -422,12 +457,26 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     setDocumentData((prev) =>
       prev ? { ...prev, content: snapshot.content, version: snapshot.version } : prev
     );
-    const rootPath = documentDataRef.current?.mainEntryPath || 'main.tex';
-    reconcileListenerRef.current?.(rootPath, snapshot.content);
+    // Não chama resync/reconcile aqui: digitação posterior ao disparo do checkpoint permanece intacta no OT
+  }, []);
+
+  const handlePersistenceAck = useCallback((payload: PersistenceAckPayload) => {
+    setSaveStatus('synced');
+    setLastSavedAt(new Date(payload.timestamp).toLocaleTimeString());
+    setDocumentData((prev) =>
+      prev ? { ...prev, version: Math.max(prev.version, payload.version) } : prev
+    );
   }, []);
 
   const handleSnapshotRestored = useCallback((payload: SnapshotRestoredPayload) => {
     const rootPath = documentDataRef.current?.mainEntryPath || 'main.tex';
+    const nextEpoch = payload.collabEpoch;
+    if (nextEpoch) {
+      collabEpochRef.current = nextEpoch;
+      setCollabEpoch(nextEpoch);
+    }
+    const nextCollabVersion = payload.collabVersion ?? 0;
+
     setDocumentData((prev) =>
       prev
         ? {
@@ -437,8 +486,43 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
           }
         : prev
     );
+    setCollabVersion(nextCollabVersion);
+    setFileCollabVersions({ [rootPath]: nextCollabVersion });
+
+    const nextFileContents: Record<string, string> = {};
+    if (payload.files) {
+      for (const f of payload.files) {
+        const fPath = 'path' in f ? f.path : f.name;
+        if (fPath && fPath !== rootPath && typeof f.content === 'string') {
+          nextFileContents[fPath] = f.content;
+        }
+      }
+    }
+    fileContentsRef.current = nextFileContents;
+    setFileContents(nextFileContents);
     setSaveStatus('synced');
-    reconcileListenerRef.current?.(rootPath, payload.snapshot.content);
+
+    const currentActive = activeFileRef.current || rootPath;
+    if (currentActive !== rootPath) {
+      if (currentActive in nextFileContents) {
+        resyncListenerRef.current?.(
+          currentActive,
+          nextFileContents[currentActive],
+          nextCollabVersion,
+          {
+            clearAll: true,
+            preserveUnconfirmed: false,
+          }
+        );
+        return;
+      }
+      // Arquivo secundário ativo não existe mais no snapshot restaurado: volta para a raiz
+      setActiveFile(rootPath);
+    }
+    resyncListenerRef.current?.(rootPath, payload.snapshot.content, nextCollabVersion, {
+      clearAll: true,
+      preserveUnconfirmed: false,
+    });
   }, []);
 
   const handleCommentAdded = useCallback((comment: ReviewComment) => {
@@ -462,8 +546,9 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     collaborators,
     remoteCursors,
     activeEditor,
-    sendDelta,
     sendCollabUpdates,
+    pullUpdates,
+    restoreSnapshot,
     sendCursorMove,
     sendRawMessage,
     requestReconcile,
@@ -472,168 +557,135 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     userId,
     userName,
     activeFile,
-    onRemoteDelta: handleRemoteDelta,
     onRemoteCollabUpdates: handleRemoteCollabUpdates,
+    onResyncRequired: handleResyncRequired,
     onSyncInit: handleSyncInit,
     onSnapshotSaved: handleSnapshotSaved,
+    onPersistenceAck: handlePersistenceAck,
     onSnapshotRestored: handleSnapshotRestored,
     onReconcileSync: handleReconcileSync,
+    onFileContentUpdated: handleFileContentUpdated,
     onCommentAdded: handleCommentAdded,
     onCommentRepliedOrResolved: handleCommentRepliedOrResolved,
     onCommentDeleted: handleCommentDeleted,
   });
 
-  // Notifica colaboradores na mudança de arquivo ativo
+  pullUpdatesRef.current = pullUpdates;
+  requestReconcileRef.current = requestReconcile;
+
   useEffect(() => {
-    sendCursorMove(0, activeFile);
-  }, [activeFile, sendCursorMove]);
+    if (isConnected) {
+      sendCursorMove(0, activeFile);
+    }
+  }, [activeFile, isConnected, sendCursorMove]);
 
-  // Referência para garantir que a compilação inicial ocorra apenas uma vez por documento (evitando loop infinito de erros)
   const initialCompileAttemptedRef = useRef<string | null>(null);
+  const lastAutoCompiledContentRef = useRef<string | null>(null);
 
-  // Compilação automática protegida por rede
   const handleRecompileSafe = useCallback(async () => {
     if (!isOnline) {
       console.warn('[Compiler] Compilação cancelada: cliente em modo offline');
       return;
     }
-    return recompile();
-  }, [isOnline, recompile]);
+    return recompile({
+      engine: settings.engine,
+      draftMode: settings.draftMode,
+      stopOnError: settings.stopOnError,
+    });
+  }, [isOnline, recompile, settings.engine, settings.draftMode, settings.stopOnError]);
 
-  // Compilação inicial automática do documento ao carregar
   useEffect(() => {
     if (documentData?.id && initialCompileAttemptedRef.current !== documentData.id && isOnline) {
       initialCompileAttemptedRef.current = documentData.id;
-      handleRecompileSafe();
+      lastAutoCompiledContentRef.current = JSON.stringify({
+        content: documentData.content ?? '',
+        fileContents,
+        engine: settings.engine,
+        draftMode: settings.draftMode,
+        stopOnError: settings.stopOnError,
+      });
+      void handleRecompileSafe();
     }
-  }, [documentData?.id, handleRecompileSafe, isOnline]);
-
-  const operationsBufferRef = useRef<DeltaOperation[]>([]);
-  const operationsDebounceRef = useRef<number | null>(null);
-  const contentDebounceRef = useRef<number | null>(null);
+  }, [
+    documentData?.id,
+    documentData?.content,
+    fileContents,
+    handleRecompileSafe,
+    isOnline,
+    settings.engine,
+    settings.draftMode,
+    settings.stopOnError,
+  ]);
 
   useEffect(() => {
+    if (!settings.autoCompile || !isSynced || !isOnline || !isConnected || !documentData?.id) {
+      return;
+    }
+
+    const currentSignature = JSON.stringify({
+      content: documentData.content ?? '',
+      fileContents,
+      engine: settings.engine,
+      draftMode: settings.draftMode,
+      stopOnError: settings.stopOnError,
+    });
+
+    if (lastAutoCompiledContentRef.current === currentSignature) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      lastAutoCompiledContentRef.current = currentSignature;
+      void handleRecompileSafe();
+    }, 1500);
+
     return () => {
-      if (contentDebounceRef.current !== null) clearTimeout(contentDebounceRef.current);
-      if (operationsDebounceRef.current !== null) clearTimeout(operationsDebounceRef.current);
+      window.clearTimeout(timer);
     };
-  }, []);
+  }, [
+    settings.autoCompile,
+    settings.engine,
+    settings.draftMode,
+    settings.stopOnError,
+    isSynced,
+    isOnline,
+    isConnected,
+    documentData?.id,
+    documentData?.content,
+    fileContents,
+    handleRecompileSafe,
+  ]);
 
-  // Delta local no main.tex
-  const handleApplyLocalDelta = useCallback(
-    (delta: Omit<DeltaOperation, 'userId' | 'userName' | 'timestamp'>) => {
-      setSaveStatus((prev) => (prev !== 'pending_debounce' ? 'pending_debounce' : prev));
-
-      const fullDelta: DeltaOperation = {
-        ...delta,
-        userId,
-        userName,
-        timestamp: Date.now(),
-      };
-
-      // Bufferiza operações com debounce de 500ms para evitar re-render em cascata do React a cada caractere
-      operationsBufferRef.current = [fullDelta, ...operationsBufferRef.current.slice(0, 49)];
-      if (operationsDebounceRef.current !== null) {
-        clearTimeout(operationsDebounceRef.current);
-      }
-      operationsDebounceRef.current = window.setTimeout(() => {
-        setOperations(operationsBufferRef.current);
-      }, 500);
-
-      const rootPath =
-        documentDataRef.current?.mainEntryPath || documentData?.mainEntryPath || 'main.tex';
-      sendDelta(rootPath, delta);
-    },
-    [userId, userName, sendDelta, documentData?.mainEntryPath]
-  );
-
-  // Delta em arquivos secundários
-  const handleSecondaryDelta = useCallback(
-    (delta: { type: 'insert' | 'delete'; position: number; text?: string; length?: number }) => {
-      const current = fileContentsRef.current[activeFile] ?? fileContents[activeFile] ?? '';
-      let updated = current;
-      const pos = Math.max(0, Math.min(delta.position, current.length));
-      if (delta.type === 'insert' && delta.text) {
-        updated = current.slice(0, pos) + delta.text + current.slice(pos);
-      } else if (delta.type === 'delete' && delta.length) {
-        updated = current.slice(0, pos) + current.slice(pos + delta.length);
-      }
-
-      fileContentsRef.current[activeFile] = updated;
-      setSecondarySaveStatus((prev) =>
-        prev[activeFile] !== 'pending_debounce'
-          ? {
-              ...prev,
-              [activeFile]: 'pending_debounce',
-            }
-          : prev
-      );
-
-      sendDelta(activeFile, delta);
-
-      const tab = openTabs.find((t) => t.name === activeFile);
-      if (!tab || tab.isMain) return;
-
-      if (fileSaveDebounceRef.current[activeFile]) {
-        clearTimeout(fileSaveDebounceRef.current[activeFile]);
-      }
-
-      fileSaveDebounceRef.current[activeFile] = setTimeout(async () => {
-        setSecondarySaveStatus((prev) => ({ ...prev, [activeFile]: 'saving' }));
-        try {
-          const finalContent = fileContentsRef.current[activeFile] ?? updated;
-          await EditorService.updateFileContent({
-            documentId,
-            fileId: tab.id,
-            content: finalContent,
-          });
-          setSecondarySaveStatus((prev) => ({
-            ...prev,
-            [activeFile]: 'synced',
-          }));
-        } catch (err) {
-          console.error('[Editor] Erro ao salvar arquivo secundário:', err);
-          setSecondarySaveStatus((prev) => ({
-            ...prev,
-            [activeFile]: 'synced',
-          }));
-        }
-      }, 1000);
-    },
-    [activeFile, fileContents, openTabs, documentId, sendDelta]
-  );
   const handlePushCollabUpdates = useCallback(
-    (file: string, version: number, updates: CollabUpdateJSON[]) => {
-      sendCollabUpdates(file, version, updates);
-      setSaveStatus('pending_debounce');
+    (file: string, version: number, updates: CollabUpdateJSON[], epoch?: string): boolean => {
+      const sent = sendCollabUpdates(file, version, updates, epoch);
+      if (sent) {
+        setSaveStatus('pending_debounce');
+      }
+      return sent;
     },
     [sendCollabUpdates]
+  );
+
+  const handlePullUpdates = useCallback(
+    (file: string, version: number, epoch?: string): boolean => {
+      return pullUpdates(file, version, epoch);
+    },
+    [pullUpdates]
   );
 
   const handleDocContentChange = useCallback(
     (newContent: string) => {
       const rootPath = documentDataRef.current?.mainEntryPath || 'main.tex';
-
-      // Mantém referências síncronas atualizadas instantaneamente na memória
       if (activeFile === rootPath || !activeFile) {
         if (documentDataRef.current) {
           documentDataRef.current.content = newContent;
         }
+        setDocumentData((prev) => (prev ? { ...prev, content: newContent } : prev));
       } else {
         fileContentsRef.current[activeFile] = newContent;
+        setFileContents((prev) => ({ ...prev, [activeFile]: newContent }));
       }
-
-      // Debounce na propagação para o estado React (300ms) para digitação suave a 60-120fps
-      if (contentDebounceRef.current !== null) {
-        clearTimeout(contentDebounceRef.current);
-      }
-      contentDebounceRef.current = window.setTimeout(() => {
-        if (activeFile === rootPath || !activeFile) {
-          setDocumentData((prev) => (prev ? { ...prev, content: newContent } : prev));
-        } else {
-          setFileContents((prev) => ({ ...prev, [activeFile]: newContent }));
-        }
-      }, 300);
     },
     [activeFile]
   );
@@ -658,6 +710,18 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     }
   }, [flushMutation]);
 
+  const handleRestoreSnapshot = useCallback(
+    (snapshotId: string) => {
+      restoreSnapshot(snapshotId);
+    },
+    [restoreSnapshot]
+  );
+
+  const handleBackgroundFileContentChange = useCallback((file: string, content: string) => {
+    fileContentsRef.current[file] = content;
+    setFileContents((prev) => ({ ...prev, [file]: content }));
+  }, []);
+
   const handleOpenFile = useCallback(
     async (file: ProjectFile) => {
       setOpenTabs((prev) => {
@@ -675,12 +739,17 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
 
       if (!file.isMain) {
         try {
-          const freshContent = await EditorService.fetchFileContent({
+          const snapshot = await EditorService.fetchFileContent({
             documentId,
             fileId: file.id,
           });
-          fileContentsRef.current[file.name] = freshContent;
-          setFileContents((prev) => ({ ...prev, [file.name]: freshContent }));
+          fileContentsRef.current[file.name] = snapshot.content;
+          setFileContents((prev) => ({ ...prev, [file.name]: snapshot.content }));
+          setFileCollabVersions((prev) => ({ ...prev, [file.name]: snapshot.version }));
+          if (snapshot.epoch && !collabEpochRef.current) {
+            collabEpochRef.current = snapshot.epoch;
+            setCollabEpoch(snapshot.epoch);
+          }
         } catch (err) {
           console.error('[Editor] Erro ao buscar conteúdo do arquivo:', err);
           if (file.content !== undefined && file.content !== null) {
@@ -702,54 +771,32 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
       setOpenTabs((prev) => {
         const filtered = prev.filter((t) => t.name !== fileName);
         if (activeFile === fileName) {
-          const rootName = documentData?.mainEntryPath || 'main.tex';
+          const rootName = documentDataRef.current?.mainEntryPath || 'main.tex';
           const next = filtered[filtered.length - 1] || { name: rootName };
           setActiveFile(next.name);
         }
         return filtered;
       });
     },
-    [activeFile, documentData?.mainEntryPath]
+    [activeFile]
   );
 
-  const handleInsertSnippet = useCallback(
-    (snippet: string) => {
-      if (documentData) {
-        const insertPos = documentData.content.indexOf('\\end{document}');
-        const pos = insertPos !== -1 ? insertPos : documentData.content.length;
-        const rootPath = documentData.mainEntryPath || 'main.tex';
-        const delta = {
-          file: rootPath,
-          type: 'insert' as const,
-          position: pos,
-          text: `\n${snippet}\n`,
-          userId,
-          userName,
-          timestamp: Date.now(),
-        };
-        sendRawMessage({
-          type: 'APPLY_DELTA',
-          file: rootPath,
-          delta,
-        });
-      }
-    },
-    [documentData, userId, userName, sendRawMessage]
-  );
+  const handleInsertSnippet = useCallback((snippet: string) => {
+    editorActionsRef.current?.insertSnippet(snippet);
+  }, []);
 
   const handleAddComment = useCallback(
     (content: string, explicitSelection?: { from: number; to: number; selectedText: string }) => {
-      const newComm = {
-        documentId,
-        file: activeFile,
-        from: explicitSelection ? explicitSelection.from : 0,
-        to: explicitSelection ? explicitSelection.to : 0,
-        selectedText: explicitSelection ? explicitSelection.selectedText : '',
-        content,
-      };
       sendRawMessage({
         type: 'ADD_COMMENT',
-        comment: newComm,
+        comment: {
+          documentId,
+          file: activeFile,
+          from: explicitSelection ? explicitSelection.from : 0,
+          to: explicitSelection ? explicitSelection.to : 0,
+          selectedText: explicitSelection ? explicitSelection.selectedText : '',
+          content,
+        },
       });
     },
     [documentId, activeFile, sendRawMessage]
@@ -794,73 +841,139 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
   }, [remoteCursors, activeFile, documentData?.mainEntryPath]);
 
   const effectiveSaveStatus: SaveStatus = !isConnected || !isOnline ? 'offline' : saveStatus;
+  const activeCollabVersion =
+    fileCollabVersions[activeFile] ??
+    (activeFile === (documentData?.mainEntryPath || 'main.tex') ? collabVersion : 0);
 
-  const value: CollabEditorContextValue = {
-    documentId,
-    documentData,
-    userId,
-    userName,
-    collaborators,
-    remoteCursors,
-    activeFileRemoteCursors,
-    activeEditor,
-    saveStatus: effectiveSaveStatus,
-    secondarySaveStatus,
-    lastSavedAt,
-    isConnected: isConnected && isOnline,
-    isOnline,
-    isFlushing,
-    snapshots,
-    operations,
-    activeFile,
-    setActiveFile,
-    openTabs,
-    fileContents,
-    settings,
-    updateSettings,
-    layoutMode,
-    setLayoutMode,
-    showHistory,
-    setShowHistory,
-    showReview,
-    setShowReview,
-    comments,
-    activeCommentId,
-    setActiveCommentId,
-    isReviewer,
-    pdfBlobUrl,
-    isCompiling,
-    compileError,
-    lastCompiledAt,
-    recompile: handleRecompileSafe,
-    isSynced,
-    collabVersion:
-      fileCollabVersions[activeFile] ??
-      (activeFile === (documentData?.mainEntryPath || 'main.tex') ? collabVersion : 0),
-    incomingCollabUpdates,
-    incomingRemoteDelta,
-    handlePushCollabUpdates,
-    handleDocContentChange,
-    handleApplyLocalDelta,
-    handleSecondaryDelta,
-    handleCursorMove,
-    handleManualFlush,
-    handleOpenFile,
-    handleCloseTab,
-    handleInsertSnippet,
-    handleAddComment,
-    handleReplyComment,
-    handleResolveComment,
-    handleDeleteComment,
-    historyStatus,
-    setHistoryStatus,
-    handleUndo,
-    handleRedo,
-    registerEditorActions,
-    registerRemoteDeltaListener,
-    registerReconcileListener,
-    requestReconcile,
-  };
+  const value = useMemo<CollabEditorContextValue>(
+    () => ({
+      documentId,
+      documentData,
+      userId,
+      userName,
+      collaborators,
+      remoteCursors,
+      activeFileRemoteCursors,
+      activeEditor,
+      saveStatus: effectiveSaveStatus,
+      secondarySaveStatus,
+      lastSavedAt,
+      isConnected: isConnected && isOnline,
+      isOnline,
+      isSynced,
+      isFlushing,
+      snapshots,
+      operations,
+      activeFile,
+      setActiveFile,
+      openTabs,
+      fileContents,
+      settings,
+      updateSettings,
+      layoutMode,
+      setLayoutMode,
+      showHistory,
+      setShowHistory,
+      showReview,
+      setShowReview,
+      showSettings,
+      setShowSettings,
+      comments,
+      activeCommentId,
+      setActiveCommentId,
+      isReviewer,
+      historyStatus,
+      setHistoryStatus,
+      handleUndo,
+      handleRedo,
+      handleOpenSearch,
+      registerEditorActions,
+      pdfBlobUrl,
+      isCompiling,
+      compileError,
+      lastCompiledAt,
+      recompile: handleRecompileSafe,
+      collabVersion: activeCollabVersion,
+      collabEpoch,
+      handlePushCollabUpdates,
+      handlePullUpdates,
+      handleDocContentChange,
+      handleCursorMove,
+      handleManualFlush,
+      handleRestoreSnapshot,
+      handleOpenFile,
+      handleCloseTab,
+      handleInsertSnippet,
+      handleAddComment,
+      handleReplyComment,
+      handleResolveComment,
+      handleDeleteComment,
+      registerCollabUpdatesListener,
+      registerResyncListener,
+      handleBackgroundFileContentChange,
+      requestReconcile,
+    }),
+    [
+      documentId,
+      documentData,
+      userId,
+      userName,
+      collaborators,
+      remoteCursors,
+      activeFileRemoteCursors,
+      activeEditor,
+      effectiveSaveStatus,
+      secondarySaveStatus,
+      lastSavedAt,
+      isConnected,
+      isOnline,
+      isSynced,
+      isFlushing,
+      snapshots,
+      operations,
+      activeFile,
+      openTabs,
+      fileContents,
+      settings,
+      updateSettings,
+      layoutMode,
+      showHistory,
+      showReview,
+      showSettings,
+      comments,
+      activeCommentId,
+      isReviewer,
+      historyStatus,
+      handleUndo,
+      handleRedo,
+      handleOpenSearch,
+      registerEditorActions,
+      pdfBlobUrl,
+      isCompiling,
+      compileError,
+      lastCompiledAt,
+      handleRecompileSafe,
+      activeCollabVersion,
+      collabEpoch,
+      handlePushCollabUpdates,
+      handlePullUpdates,
+      handleDocContentChange,
+      handleCursorMove,
+      handleManualFlush,
+      handleRestoreSnapshot,
+      handleOpenFile,
+      handleCloseTab,
+      handleInsertSnippet,
+      handleAddComment,
+      handleReplyComment,
+      handleResolveComment,
+      handleDeleteComment,
+      registerCollabUpdatesListener,
+      registerResyncListener,
+      handleBackgroundFileContentChange,
+      requestReconcile,
+    ]
+  );
 
   return <CollabEditorContext.Provider value={value}>{children}</CollabEditorContext.Provider>;
 }

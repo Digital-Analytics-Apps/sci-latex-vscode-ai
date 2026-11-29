@@ -1,21 +1,21 @@
-import { useCallback, useState } from 'react';
+import { useMemo, useState } from 'react';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
-import { useColorMode } from '../../../theme';
-import { useCollabEditor } from '../context/CollabEditorContext';
-import { DeltaOperation } from '../types/collab.types';
-import { ActiveSidebarPanel, ActivityRail } from './ActivityRail';
-import { FileTreeSidebar } from './FileTreeSidebar';
-import { EditorTabBar } from './EditorTabBar';
-import { CodeMirrorEditor, EditorLineLayoutInfo } from './CodeMirrorEditor';
-import { PdfPreview } from './PdfPreview';
-import { HistorySidebar } from './HistorySidebar';
-import { ReviewSidebar } from './ReviewSidebar';
-import { SettingsModal } from './SettingsModal';
-import { EditorDiffViewer } from './EditorDiffViewer';
-import { DocumentSnapshot } from '../types/collab.types';
 import { ResizableSplitLayout } from '../../../components/common/ResizableSplitLayout';
 import { API_BASE } from '../../../constants/api.constants';
+import { useColorMode } from '../../../theme';
+import { useCollabEditor } from '../context/CollabEditorContext';
+import { useProjectFilesQuery } from '../hooks/useProjectFilesQuery';
+import { DocumentSnapshot } from '../types/collab.types';
+import { ActiveSidebarPanel, ActivityRail } from './ActivityRail';
+import { CodeMirrorEditor, EditorLineLayoutInfo } from './CodeMirrorEditor';
+import { EditorDiffViewer } from './EditorDiffViewer';
+import { EditorTabBar } from './EditorTabBar';
+import { FileTreeSidebar } from './FileTreeSidebar';
+import { HistorySidebar } from './HistorySidebar';
+import { PdfPreview } from './PdfPreview';
+import { ReviewSidebar } from './ReviewSidebar';
+import { SettingsModal } from './SettingsModal';
 
 export function EditorWorkspace() {
   const { mode: themeMode, toggleColorMode } = useColorMode();
@@ -25,8 +25,9 @@ export function EditorWorkspace() {
     userId,
     userName,
     collabVersion,
-    incomingCollabUpdates,
+    collabEpoch,
     handlePushCollabUpdates,
+    handlePullUpdates,
     handleDocContentChange,
     collaborators,
     activeFileRemoteCursors,
@@ -50,6 +51,8 @@ export function EditorWorkspace() {
     setShowHistory,
     showReview,
     setShowReview,
+    showSettings,
+    setShowSettings,
     comments,
     activeCommentId,
     setActiveCommentId,
@@ -59,8 +62,6 @@ export function EditorWorkspace() {
     compileError,
     lastCompiledAt,
     recompile,
-    handleApplyLocalDelta,
-    handleSecondaryDelta,
     handleCursorMove,
     handleOpenFile,
     handleCloseTab,
@@ -70,15 +71,17 @@ export function EditorWorkspace() {
     handleResolveComment,
     handleDeleteComment,
     handleManualFlush,
+    handleRestoreSnapshot,
     isFlushing,
     setHistoryStatus,
     registerEditorActions,
-    registerRemoteDeltaListener,
-    registerReconcileListener,
+    registerCollabUpdatesListener,
+    registerResyncListener,
+    handleBackgroundFileContentChange,
+    requestReconcile,
   } = useCollabEditor();
 
   const [activeSidebarPanel, setActiveSidebarPanel] = useState<ActiveSidebarPanel>('files');
-  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [lineLayoutInfo, setLineLayoutInfo] = useState<EditorLineLayoutInfo | null>(null);
   const [pendingCommentSelection, setPendingCommentSelection] = useState<{
     from: number;
@@ -86,26 +89,26 @@ export function EditorWorkspace() {
     selectedText: string;
   } | null>(null);
   const [diffSnapshot, setDiffSnapshot] = useState<DocumentSnapshot | null>(null);
+  const { data: projectFiles = [] } = useProjectFilesQuery(documentId);
+
+  const bibContent = useMemo(
+    () =>
+      projectFiles
+        .filter((f) => f.type === 'bib' || f.name.endsWith('.bib'))
+        .map((f) => fileContents[f.name] ?? f.content ?? '')
+        .filter(Boolean)
+        .join('\n'),
+    [projectFiles, fileContents]
+  );
 
   const isMainFile = activeFile === (documentData?.mainEntryPath || 'main.tex');
-
-  const handleEditorDelta = useCallback(
-    (delta: Omit<DeltaOperation, 'userId' | 'userName' | 'timestamp'>) => {
-      if (isMainFile) {
-        handleApplyLocalDelta(delta);
-      } else {
-        handleSecondaryDelta(delta);
-      }
-    },
-    [isMainFile, handleApplyLocalDelta, handleSecondaryDelta]
-  );
 
   if (!documentData || !isSynced) {
     return (
       <Box
         sx={{
           display: 'flex',
-          height: 'calc(100vh - 56px)',
+          height: '100%',
           alignItems: 'center',
           justifyContent: 'center',
           backgroundColor: 'background.default',
@@ -121,11 +124,9 @@ export function EditorWorkspace() {
   const currentUserColor = collaborators.find((c) => c.userId === userId)?.color;
   const currentSaveStatus: 'synced' | 'saving' | 'offline' = !isConnected
     ? 'offline'
-    : isMainFile
-      ? saveStatus === 'synced'
-        ? 'synced'
-        : 'saving'
-      : 'synced';
+    : saveStatus === 'synced'
+      ? 'synced'
+      : 'saving';
 
   const handleCommentSelectionRequest = (
     from: number,
@@ -153,7 +154,6 @@ export function EditorWorkspace() {
         backgroundColor: 'background.default',
       }}
     >
-      {/* Activity Rail lateral */}
       <ActivityRail
         activePanel={activeSidebarPanel}
         onSelectPanel={(panel: ActiveSidebarPanel) => {
@@ -163,12 +163,12 @@ export function EditorWorkspace() {
         }}
         themeMode={themeMode}
         onToggleTheme={toggleColorMode}
-        onOpenSettings={() => setIsSettingsOpen(true)}
+        onOpenSettings={() => setShowSettings(true)}
         snapshotsCount={snapshots.length}
         commentsCount={comments.filter((c) => c.status === 'open').length}
+        uiLanguage={settings.uiLanguage}
       />
 
-      {/* Sidebar: Árvore de Arquivos (com .cls, .bib, imagens do MinIO) */}
       {activeSidebarPanel === 'files' && (
         <FileTreeSidebar
           documentId={documentId}
@@ -183,7 +183,6 @@ export function EditorWorkspace() {
         />
       )}
 
-      {/* Área Central: Code Editor e/ou PDF Viewer com redimensionamento contínuo estilo Overleaf */}
       <Box
         component="main"
         sx={{
@@ -253,22 +252,25 @@ export function EditorWorkspace() {
 
                 <Box sx={{ flex: 1, overflow: 'hidden', height: '100%' }}>
                   <CodeMirrorEditor
-                    key={`${activeFile}-${userId}`}
+                    key={documentId}
                     content={currentEditorContent}
-                    version={documentData.version}
                     collabVersion={collabVersion}
-                    currentUserId={userId}
+                    collabEpoch={collabEpoch}
+                    isConnected={isConnected}
                     activeFile={activeFile}
                     onPushCollabUpdates={handlePushCollabUpdates}
-                    incomingCollabUpdates={incomingCollabUpdates}
+                    onPullUpdates={handlePullUpdates}
+                    onRequestReconcile={requestReconcile}
                     onDocContentChange={handleDocContentChange}
-                    saveStatus={isMainFile ? saveStatus : 'synced'}
+                    saveStatus={saveStatus}
                     lastSavedAt={lastSavedAt}
                     remoteCursors={activeFileRemoteCursors}
                     activeEditor={activeEditor}
                     currentUserColor={currentUserColor}
                     currentUserName={userName}
                     theme={themeMode}
+                    bibContent={bibContent}
+                    compileError={compileError}
                     settings={settings}
                     comments={comments}
                     activeCommentId={activeCommentId}
@@ -276,11 +278,11 @@ export function EditorWorkspace() {
                     onRequestAddComment={handleCommentSelectionRequest}
                     onLinePositionsChange={setLineLayoutInfo}
                     onCursorMove={handleCursorMove}
-                    onApplyLocalDelta={handleEditorDelta}
                     onHistoryChange={setHistoryStatus}
                     onRegisterActions={registerEditorActions}
-                    onRegisterRemoteDeltaListener={registerRemoteDeltaListener}
-                    onRegisterReconcileListener={registerReconcileListener}
+                    onRegisterCollabUpdatesListener={registerCollabUpdatesListener}
+                    onRegisterResyncListener={registerResyncListener}
+                    onBackgroundFileContentChange={handleBackgroundFileContentChange}
                     readOnly={isReviewer || !isOnline}
                   />
                 </Box>
@@ -304,6 +306,10 @@ export function EditorWorkspace() {
                 isCompiling={isCompiling}
                 compileError={compileError}
                 lastCompiledAt={lastCompiledAt}
+                themeMode={themeMode}
+                invertPdfDark={settings.invertPdfDark}
+                engine={settings.engine}
+                uiLanguage={settings.uiLanguage}
                 onRecompile={recompile}
                 isOnline={isOnline}
               />
@@ -312,7 +318,6 @@ export function EditorWorkspace() {
         />
       </Box>
 
-      {/* Sidebar do Histórico de Snapshots */}
       {showHistory && (
         <HistorySidebar
           documentId={documentId}
@@ -324,36 +329,20 @@ export function EditorWorkspace() {
         />
       )}
 
-      {/* Modal de Configurações */}
       <SettingsModal
-        open={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
+        open={showSettings}
+        onClose={() => setShowSettings(false)}
         settings={settings}
         onUpdateSettings={updateSettings}
       />
       <EditorDiffViewer
         open={Boolean(diffSnapshot)}
         snapshot={diffSnapshot}
-        currentContent={currentEditorContent}
+        currentContent={documentData.content}
         themeMode={themeMode}
         onClose={() => setDiffSnapshot(null)}
         onRestoreVersion={(snap) => {
-          if (isMainFile) {
-            handleApplyLocalDelta({
-              type: 'insert',
-              position: 0,
-              text: snap.content,
-              length: currentEditorContent.length,
-            });
-            handleDocContentChange(snap.content);
-          } else {
-            handleSecondaryDelta({
-              type: 'insert',
-              position: 0,
-              text: snap.content,
-              length: currentEditorContent.length,
-            });
-          }
+          handleRestoreSnapshot(snap.id);
           setDiffSnapshot(null);
         }}
       />

@@ -1,33 +1,145 @@
 import { FastifyReply, FastifyRequest } from 'fastify';
+import { POD_ID, redisService, RedisService } from '../../infra/redis/redis.service';
+import { UserPayload } from '../../middlewares/auth.middleware';
+import { CompileDocumentOptions } from './documents.schema';
 import { defaultDocumentsService, DocumentsService } from './documents.service';
 
 export class DocumentsController {
-  constructor(private service: DocumentsService = defaultDocumentsService) {}
+  constructor(
+    private readonly service: DocumentsService = defaultDocumentsService,
+    private readonly redis: RedisService = redisService
+  ) {}
+
+  private async relayToOwnerIfRemote(
+    documentId: string,
+    request: FastifyRequest | undefined,
+    reply: FastifyReply
+  ): Promise<boolean> {
+    if (!request || request.headers['x-scia-relayed-from'] || !this.redis.isReady) {
+      return false;
+    }
+
+    const lease = await this.redis.getDocumentLease(documentId);
+    if (!lease.owner || lease.owner === POD_ID || !lease.internalUrl) {
+      return false;
+    }
+
+    try {
+      const headers: Record<string, string> = {
+        'x-scia-relayed-from': POD_ID,
+      };
+      if (request.headers.authorization) {
+        headers.authorization = request.headers.authorization;
+      }
+      if (request.headers.cookie) {
+        headers.cookie = request.headers.cookie;
+      }
+
+      let body: string | undefined;
+      if (request.method !== 'GET' && request.method !== 'HEAD' && request.body !== undefined) {
+        body = JSON.stringify(request.body);
+        headers['content-type'] = 'application/json';
+      }
+
+      const upstream = await fetch(`${lease.internalUrl}${request.url}`, {
+        method: request.method,
+        headers,
+        body,
+        signal: AbortSignal.timeout(30000),
+      });
+
+      const contentType = upstream.headers.get('content-type');
+      const contentDisposition = upstream.headers.get('content-disposition');
+      if (contentType) reply.header('content-type', contentType);
+      if (contentDisposition) reply.header('content-disposition', contentDisposition);
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      await reply.status(upstream.status).send(buf);
+      return true;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[Documents REST Relay] Falha ao encaminhar ${request.method} ${request.url} para Pod Dono ${lease.owner}:`,
+        msg
+      );
+      return false;
+    }
+  }
+
+  private async ensureAccess(
+    user: UserPayload | undefined,
+    documentId: string,
+    reply: FastifyReply,
+    requireWrite = false
+  ): Promise<boolean> {
+    if (!user) {
+      await reply.status(401).send({ error: 'Não autenticado' });
+      return false;
+    }
+
+    const access = await this.service.checkDocumentAccess(user.sub, user.role, documentId);
+    if (!access.exists) {
+      await reply.status(404).send({ error: `Documento ${documentId} não encontrado` });
+      return false;
+    }
+    if (!access.allowed) {
+      await reply.status(403).send({ error: 'Sem permissão para acessar este documento' });
+      return false;
+    }
+    if (requireWrite && access.isReadOnly) {
+      await reply.status(403).send({ error: 'Permissão somente leitura para este documento' });
+      return false;
+    }
+    return true;
+  }
 
   async list(request: FastifyRequest, reply: FastifyReply) {
+    if (!request.user) {
+      return reply.status(401).send({ error: 'Não autenticado' });
+    }
     const docs = await this.service.listDocuments();
     return reply.status(200).send(docs);
   }
 
-  async getById(request: FastifyRequest<{ Params: { documentId: string } }>, reply: FastifyReply) {
-    const { documentId } = request.params;
+  async getById(
+    documentId: string,
+    user: UserPayload | undefined,
+    reply: FastifyReply,
+    request?: FastifyRequest
+  ) {
+    if (!(await this.ensureAccess(user, documentId, reply))) return;
+    if (await this.relayToOwnerIfRemote(documentId, request, reply)) return;
     try {
       const doc = await this.service.getDocument(documentId);
       return reply.status(200).send(doc);
     } catch (err: unknown) {
-      const error = err as Error;
-      return reply.status(404).send({ error: error.message });
+      const error = err instanceof Error ? err.message : String(err);
+      return reply.status(404).send({ error });
     }
   }
 
+  async issueWsTicket(documentId: string, request: FastifyRequest, reply: FastifyReply) {
+    if (!(await this.ensureAccess(request.user, documentId, reply))) return;
+    const user = request.user!;
+    const ticket = request.server.jwt.sign(
+      {
+        sub: user.sub,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        purpose: 'ws-ticket',
+        documentId,
+      },
+      { expiresIn: '60s' }
+    );
+    return reply.status(200).send({ ticket, expiresInSeconds: 60 });
+  }
+
   async create(
-    request: FastifyRequest<{
-      Body: { title: string; templateId?: string; initialContent?: string };
-    }>,
+    body: { title: string; templateId?: string; initialContent?: string },
     reply: FastifyReply
   ) {
-    const { title, templateId, initialContent } = request.body;
-    const doc = await this.service.createDocument(title, templateId, initialContent);
+    const doc = await this.service.createDocument(body.title, body.templateId, body.initialContent);
     return reply.status(201).send(doc);
   }
 
@@ -56,22 +168,25 @@ export class DocumentsController {
       const doc = await this.service.createDocumentFromZip(buffer, userTitle);
       return reply.status(201).send(doc);
     } catch (err: unknown) {
-      const error = err as Error;
-      return reply.status(400).send({ error: error.message });
+      const error = err instanceof Error ? err.message : String(err);
+      return reply.status(400).send({ error });
     }
   }
 
-  async getHistory(
-    request: FastifyRequest<{ Params: { documentId: string } }>,
-    reply: FastifyReply
-  ) {
-    const { documentId } = request.params;
+  async getHistory(documentId: string, user: UserPayload | undefined, reply: FastifyReply) {
+    if (!(await this.ensureAccess(user, documentId, reply))) return;
     const history = await this.service.getHistory(documentId);
     return reply.status(200).send(history);
   }
 
-  async flush(request: FastifyRequest<{ Params: { documentId: string } }>, reply: FastifyReply) {
-    const { documentId } = request.params;
+  async flush(
+    documentId: string,
+    user: UserPayload | undefined,
+    reply: FastifyReply,
+    request?: FastifyRequest
+  ) {
+    if (!(await this.ensureAccess(user, documentId, reply, true))) return;
+    if (await this.relayToOwnerIfRemote(documentId, request, reply)) return;
     const snapshot = await this.service.flushCheckpoint(documentId);
     return reply.status(200).send({
       message: snapshot ? 'Snapshot persistido com sucesso' : 'Nenhuma alteração pendente',
@@ -79,37 +194,42 @@ export class DocumentsController {
     });
   }
 
-  async compile(request: FastifyRequest<{ Params: { documentId: string } }>, reply: FastifyReply) {
-    const { documentId } = request.params;
+  async compile(
+    documentId: string,
+    user: UserPayload | undefined,
+    options: Partial<CompileDocumentOptions> | undefined,
+    reply: FastifyReply,
+    request?: FastifyRequest
+  ) {
+    if (!(await this.ensureAccess(user, documentId, reply))) return;
+    if (await this.relayToOwnerIfRemote(documentId, request, reply)) return;
     try {
-      const pdfBuffer = await this.service.compileDocument(documentId);
+      const pdfBuffer = await this.service.compileDocument(documentId, options);
       return reply
         .header('Content-Type', 'application/pdf')
         .header('Content-Disposition', `inline; filename="${documentId}.pdf"`)
         .header('Content-Length', pdfBuffer.length)
         .send(pdfBuffer);
     } catch (err: unknown) {
-      const error = err as Error;
-      return reply.status(422).send({
-        error: error.message,
-      });
+      const error = err instanceof Error ? err.message : String(err);
+      return reply.status(422).send({ error });
     }
   }
 
   async listFiles(
-    request: FastifyRequest<{ Params: { documentId: string } }>,
-    reply: FastifyReply
+    documentId: string,
+    user: UserPayload | undefined,
+    reply: FastifyReply,
+    request?: FastifyRequest
   ) {
-    const { documentId } = request.params;
+    if (!(await this.ensureAccess(user, documentId, reply))) return;
+    if (await this.relayToOwnerIfRemote(documentId, request, reply)) return;
     const files = await this.service.listProjectFiles(documentId);
     return reply.status(200).send(files);
   }
 
-  async uploadFile(
-    request: FastifyRequest<{ Params: { documentId: string } }>,
-    reply: FastifyReply
-  ) {
-    const { documentId } = request.params;
+  async uploadFile(documentId: string, request: FastifyRequest, reply: FastifyReply) {
+    if (!(await this.ensureAccess(request.user, documentId, reply, true))) return;
     const data = await request.file();
     if (!data) {
       return reply.status(400).send({ error: 'Nenhum arquivo enviado no formulário multipart' });
@@ -128,93 +248,96 @@ export class DocumentsController {
       );
       return reply.status(201).send(projectFile);
     } catch (err: unknown) {
-      const error = err as Error;
-      return reply.status(500).send({ error: `Erro no upload: ${error.message}` });
+      const error = err instanceof Error ? err.message : String(err);
+      return reply.status(500).send({ error: `Erro no upload: ${error}` });
     }
   }
 
   async getFileRaw(
-    request: FastifyRequest<{ Params: { documentId: string; fileId: string } }>,
+    documentId: string,
+    fileId: string,
+    user: UserPayload | undefined,
     reply: FastifyReply
   ) {
-    const { fileId } = request.params;
+    if (!(await this.ensureAccess(user, documentId, reply))) return;
     try {
-      const { buffer, mimeType, path } = await this.service.getProjectFileRaw(fileId);
+      const { buffer, mimeType, path } = await this.service.getProjectFileRaw(fileId, documentId);
       const filename = path.split('/').pop() || 'file';
       return reply
         .header('Content-Type', mimeType)
         .header('Content-Disposition', `inline; filename="${filename}"`)
         .send(buffer);
     } catch (err: unknown) {
-      const error = err as Error;
-      return reply.status(404).send({ error: error.message });
+      const error = err instanceof Error ? err.message : String(err);
+      return reply.status(404).send({ error });
     }
   }
 
   async deleteFile(
-    request: FastifyRequest<{ Params: { documentId: string; fileId: string } }>,
+    documentId: string,
+    fileId: string,
+    user: UserPayload | undefined,
     reply: FastifyReply
   ) {
-    const { fileId } = request.params;
+    if (!(await this.ensureAccess(user, documentId, reply, true))) return;
     try {
-      await this.service.deleteProjectFile(fileId);
+      await this.service.deleteProjectFile(fileId, documentId);
       return reply.status(200).send({ message: 'Arquivo excluído com sucesso' });
     } catch (err: unknown) {
-      const error = err as Error;
-      return reply.status(500).send({ error: error.message });
+      const error = err instanceof Error ? err.message : String(err);
+      return reply.status(500).send({ error });
     }
   }
 
   async createFile(
-    request: FastifyRequest<{
-      Params: { documentId: string };
-      Body: { path: string; content?: string };
-    }>,
+    documentId: string,
+    body: { path: string; content: string },
+    user: UserPayload | undefined,
     reply: FastifyReply
   ) {
-    const { documentId } = request.params;
-    const { path, content = '' } = request.body;
+    if (!(await this.ensureAccess(user, documentId, reply, true))) return;
     try {
-      const file = await this.service.createProjectTextFile(documentId, path, content);
+      const file = await this.service.createProjectTextFile(documentId, body.path, body.content);
       return reply.status(201).send(file);
     } catch (err: unknown) {
-      const error = err as Error;
-      return reply.status(500).send({ error: error.message });
+      const error = err instanceof Error ? err.message : String(err);
+      return reply.status(500).send({ error });
     }
   }
 
   async getFileContent(
-    request: FastifyRequest<{ Params: { documentId: string; fileId: string } }>,
-    reply: FastifyReply
+    documentId: string,
+    fileId: string,
+    user: UserPayload | undefined,
+    reply: FastifyReply,
+    request?: FastifyRequest
   ) {
-    const { fileId } = request.params;
-    const files = await this.service.listProjectFiles(request.params.documentId);
-    const file = files.find((f) => f.id === fileId);
+    if (!(await this.ensureAccess(user, documentId, reply))) return;
+    if (await this.relayToOwnerIfRemote(documentId, request, reply)) return;
+    const file = await this.service.getProjectTextFileContent(documentId, fileId);
     if (!file) {
       return reply.status(404).send({ error: 'Arquivo não encontrado' });
     }
-    return reply.status(200).send({
-      id: file.id,
-      path: file.path,
-      content: file.content || '',
-    });
+    return reply.status(200).send(file);
   }
 
   async updateFileContent(
-    request: FastifyRequest<{
-      Params: { documentId: string; fileId: string };
-      Body: { content: string };
-    }>,
-    reply: FastifyReply
+    documentId: string,
+    fileId: string,
+    body: { content: string },
+    user: UserPayload | undefined,
+    reply: FastifyReply,
+    request?: FastifyRequest
   ) {
-    const { fileId } = request.params;
-    const { content } = request.body;
+    if (!(await this.ensureAccess(user, documentId, reply, true))) return;
+    if (await this.relayToOwnerIfRemote(documentId, request, reply)) return;
     try {
-      const file = await this.service.updateProjectFileContent(fileId, content);
+      const file = await this.service.updateProjectFileContent(fileId, body.content, documentId);
       return reply.status(200).send(file);
     } catch (err: unknown) {
-      const error = err as Error;
-      return reply.status(500).send({ error: error.message });
+      const error = err instanceof Error ? err.message : String(err);
+      const status = error.includes('não encontrado') ? 404 : 500;
+      return reply.status(status).send({ error });
     }
   }
 }

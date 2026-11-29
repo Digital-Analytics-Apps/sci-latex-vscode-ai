@@ -6,6 +6,7 @@ export const DocumentSchema = z.object({
   content: z.string(),
   mainEntryPath: z.string().min(1),
   version: z.number().int().nonnegative(),
+  collabEpoch: z.string().min(1).optional(),
   ownerGeneration: z.number().int().nonnegative().optional(),
   updatedAt: z.string(),
 });
@@ -38,20 +39,88 @@ export const DocumentOperationSchema = z.object({
 
 export type DocumentOperation = z.infer<typeof DocumentOperationSchema>;
 
+export const ChangeSetPartSchema = z.union([
+  z.number().int().nonnegative(),
+  z.tuple([z.number().int().nonnegative()]).rest(z.string()),
+]);
+
+export const ChangeSetJsonSchema = z.array(ChangeSetPartSchema);
+
+export type ChangeSetJson = z.infer<typeof ChangeSetJsonSchema>;
+
 export const CollabUpdateSchema = z.object({
-  clientID: z.string(),
-  changes: z.unknown(),
+  clientID: z.string().min(1),
+  changes: ChangeSetJsonSchema,
 });
 
 export type CollabUpdate = z.infer<typeof CollabUpdateSchema>;
 
 export const PushUpdatesSchema = z.object({
   file: z.string().min(1),
-  version: z.number(),
+  version: z.number().int().nonnegative(),
+  epoch: z.string().min(1).optional(),
   updates: z.array(CollabUpdateSchema),
 });
 
 export type PushUpdates = z.infer<typeof PushUpdatesSchema>;
+
+export const WsClientMessageSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('PUSH_UPDATES'),
+    file: z.string().min(1),
+    version: z.number().int().nonnegative(),
+    epoch: z.string().min(1).optional(),
+    updates: z.array(CollabUpdateSchema),
+  }),
+  z.object({
+    type: z.literal('PULL_UPDATES'),
+    file: z.string().min(1).optional(),
+    version: z.number().int().nonnegative(),
+    epoch: z.string().min(1).optional(),
+  }),
+  z.object({
+    type: z.literal('REQUEST_RECONCILE'),
+    file: z.string().min(1).optional(),
+  }),
+  z.object({
+    type: z.literal('CURSOR_MOVE'),
+    file: z.string().min(1).optional(),
+    position: z.number().int().nonnegative(),
+    selectionStart: z.number().int().nonnegative().optional(),
+    selectionEnd: z.number().int().nonnegative().optional(),
+  }),
+  z.object({
+    type: z.literal('ADD_COMMENT'),
+    comment: z.object({
+      id: z.string().min(1).optional(),
+      file: z.string().min(1).optional(),
+      from: z.number().int().nonnegative(),
+      to: z.number().int().nonnegative(),
+      selectedText: z.string().optional(),
+      content: z.string().min(1),
+    }),
+  }),
+  z.object({
+    type: z.literal('REPLY_COMMENT'),
+    commentId: z.string().min(1),
+    content: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('RESOLVE_COMMENT'),
+    commentId: z.string().min(1),
+    status: z.enum(['open', 'resolved']),
+  }),
+  z.object({
+    type: z.literal('DELETE_COMMENT'),
+    commentId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('RESTORE_SNAPSHOT'),
+    snapshotId: z.string().min(1),
+  }),
+]);
+
+export type WsClientMessage = z.infer<typeof WsClientMessageSchema>;
 
 export const SnapshotFileEntrySchema = z.object({
   path: z.string(),
@@ -129,6 +198,14 @@ export const CreateFileBodySchema = z.object({
   path: z.string().min(1),
   content: z.string().default(''),
 });
+
+export const CompileDocumentBodySchema = z.object({
+  engine: z.enum(['pdflatex', 'xelatex', 'lualatex']).default('pdflatex'),
+  draftMode: z.boolean().default(false),
+  stopOnError: z.boolean().default(false),
+});
+
+export type CompileDocumentOptions = z.infer<typeof CompileDocumentBodySchema>;
 
 export const CommentReplySchema = z.object({
   id: z.string(),

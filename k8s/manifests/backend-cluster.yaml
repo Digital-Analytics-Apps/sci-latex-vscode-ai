@@ -66,6 +66,14 @@ spec:
               value: "http://localhost:9000"
             - name: COMPILER_URL
               value: "http://compiler:4000"
+            - name: LANGUAGETOOL_URL
+              value: "http://languagetool:8010"
+            - name: LANGUAGETOOL_TIMEOUT_MS
+              value: "25000"
+            - name: LANGUAGETOOL_CACHE_TTL_SECONDS
+              value: "120"
+            - name: LANGUAGETOOL_MAX_TEXT_CHARS
+              value: "100000"
 
             # ------------------------------------------------------------------
             # DOWNWARD API: O pod descobre seu próprio nome no Kubernetes!
@@ -76,6 +84,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: REDIS_FAIL_CLOSED
+              value: "true"
 
           # Porta interna exposta pelo container dentro do pod
           ports:

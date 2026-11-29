@@ -2,6 +2,7 @@ export type UiLanguage = 'pt-BR' | 'en';
 export type SpellcheckLanguage = 'pt-BR' | 'en-US';
 export type EditorFontSize = '12px' | '13.5px' | '15px' | '16.5px' | '18px';
 export type EditorLineHeight = '1.4' | '1.65' | '1.9'; // Compact, Normal, Relaxed
+export type CompilerEngine = 'pdflatex' | 'xelatex' | 'lualatex';
 
 export interface EditorSettings {
   // Idioma e Ortografia
@@ -22,7 +23,7 @@ export interface EditorSettings {
   invertPdfDark: boolean;
 
   // Compilador
-  engine: 'pdflatex' | 'xelatex' | 'lualatex';
+  engine: CompilerEngine;
   draftMode: boolean; // Skip images
   stopOnError: boolean;
   autoCompile: boolean;

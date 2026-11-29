@@ -17,9 +17,12 @@ import {
   FileOutput,
   History,
   MessageSquare,
+  Settings,
   WifiOff,
 } from 'lucide-react';
 import { type MouseEvent, useState } from 'react';
+import { UiLanguage } from '../../../types/settings';
+import { getTranslations } from '../../../utils/i18n';
 import { Collaborator, RemoteCursor, SaveStatus } from '../types/collab.types';
 import { CollaboratorsBar } from './CollaboratorsBar';
 import { EditorHistoryControls } from './EditorHistoryControls';
@@ -40,6 +43,7 @@ export interface IdeNavbarProps {
   isConnected?: boolean;
   isOnline?: boolean;
   isReviewer?: boolean;
+  uiLanguage?: UiLanguage;
   onLayoutChange: (mode: 'split' | 'editor' | 'pdf') => void;
   onToggleHistory: () => void;
   onManualFlush: () => void;
@@ -50,6 +54,8 @@ export interface IdeNavbarProps {
   redoCount?: number;
   onUndo?: () => void;
   onRedo?: () => void;
+  onOpenSearch?: () => void;
+  onOpenSettings?: () => void;
 }
 
 export function IdeNavbar({
@@ -69,6 +75,7 @@ export function IdeNavbar({
   isConnected = true,
   isOnline = true,
   isReviewer = false,
+  uiLanguage = 'pt-BR',
   onLayoutChange,
   onToggleHistory,
   onManualFlush,
@@ -79,7 +86,11 @@ export function IdeNavbar({
   redoCount,
   onUndo,
   onRedo,
+  onOpenSearch,
+  onOpenSettings,
 }: Readonly<IdeNavbarProps>) {
+  const isEditorReadOnly = isReviewer || !isConnected || !isOnline;
+  const t = getTranslations(uiLanguage).navbar;
   // Estados dos menus dropdown
   const [fileMenuAnchor, setFileMenuAnchor] = useState<null | HTMLElement>(null);
   const [editMenuAnchor, setEditMenuAnchor] = useState<null | HTMLElement>(null);
@@ -118,14 +129,7 @@ export function IdeNavbar({
       {/* Lado Esquerdo: Logo Overleaf + Menubar (File, Edit, View) */}
       <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
         {/* Overleaf Leaf Brand Logo */}
-        <Tooltip
-          title={
-            isConnected
-              ? 'SCI-LaTeX Studio • Conectado via WebSocket'
-              : 'SCI-LaTeX Studio • Modo Offline (Alterações salvas localmente no navegador)'
-          }
-          arrow
-        >
+        <Tooltip title={isConnected ? t.connectedTooltip : t.offlineTooltip} arrow>
           <Box
             sx={{
               position: 'relative',
@@ -187,7 +191,7 @@ export function IdeNavbar({
               },
             }}
           >
-            File
+            {t.file}
           </Button>
           <Menu
             anchorEl={fileMenuAnchor}
@@ -201,7 +205,7 @@ export function IdeNavbar({
                 handleCloseMenu(setFileMenuAnchor);
               }}
             >
-              Salvar Snapshot (Flush)
+              {t.saveSnapshot}
             </MenuItem>
             {onRecompile && (
               <MenuItem
@@ -213,14 +217,12 @@ export function IdeNavbar({
                   }
                 }}
               >
-                Recompilar PDF (Ctrl+Enter)
+                {t.recompileShortcut}
               </MenuItem>
             )}
             <Divider />
-            <MenuItem onClick={() => handleCloseMenu(setFileMenuAnchor)}>Download PDF</MenuItem>
-            <MenuItem onClick={() => handleCloseMenu(setFileMenuAnchor)}>
-              Exportar Source (.zip)
-            </MenuItem>
+            <MenuItem onClick={() => handleCloseMenu(setFileMenuAnchor)}>{t.downloadPdf}</MenuItem>
+            <MenuItem onClick={() => handleCloseMenu(setFileMenuAnchor)}>{t.exportZip}</MenuItem>
           </Menu>
 
           <Button
@@ -240,7 +242,7 @@ export function IdeNavbar({
               },
             }}
           >
-            Edit
+            {t.edit}
           </Button>
           <Menu
             anchorEl={editMenuAnchor}
@@ -249,26 +251,31 @@ export function IdeNavbar({
             sx={{ '& .MuiPaper-root': { fontSize: '0.8rem', minWidth: 160 } }}
           >
             <MenuItem
-              disabled={!canUndo}
+              disabled={isEditorReadOnly || !canUndo}
               onClick={() => {
                 onUndo?.();
                 handleCloseMenu(setEditMenuAnchor);
               }}
             >
-              Desfazer (Ctrl+Z)
+              {t.undoShortcut}
             </MenuItem>
             <MenuItem
-              disabled={!canRedo}
+              disabled={isEditorReadOnly || !canRedo}
               onClick={() => {
                 onRedo?.();
                 handleCloseMenu(setEditMenuAnchor);
               }}
             >
-              Refazer (Ctrl+Y)
+              {t.redoShortcut}
             </MenuItem>
             <Divider />
-            <MenuItem onClick={() => handleCloseMenu(setEditMenuAnchor)}>
-              Localizar (Ctrl+F)
+            <MenuItem
+              onClick={() => {
+                handleCloseMenu(setEditMenuAnchor);
+                onOpenSearch?.();
+              }}
+            >
+              {t.findShortcut}
             </MenuItem>
           </Menu>
 
@@ -289,13 +296,13 @@ export function IdeNavbar({
               },
             }}
           >
-            View
+            {t.view}
           </Button>
           <Menu
             anchorEl={viewMenuAnchor}
             open={Boolean(viewMenuAnchor)}
             onClose={() => handleCloseMenu(setViewMenuAnchor)}
-            sx={{ '& .MuiPaper-root': { fontSize: '0.8rem', minWidth: 160 } }}
+            sx={{ '& .MuiPaper-root': { fontSize: '0.8rem', minWidth: 180 } }}
           >
             <MenuItem
               onClick={() => {
@@ -303,7 +310,7 @@ export function IdeNavbar({
                 handleCloseMenu(setViewMenuAnchor);
               }}
             >
-              Split Screen (Editor + PDF)
+              {t.splitScreen}
             </MenuItem>
             <MenuItem
               onClick={() => {
@@ -311,7 +318,7 @@ export function IdeNavbar({
                 handleCloseMenu(setViewMenuAnchor);
               }}
             >
-              Apenas Editor
+              {t.editorOnly}
             </MenuItem>
             <MenuItem
               onClick={() => {
@@ -319,8 +326,21 @@ export function IdeNavbar({
                 handleCloseMenu(setViewMenuAnchor);
               }}
             >
-              Apenas PDF
+              {t.pdfOnly}
             </MenuItem>
+            {onOpenSettings && (
+              <>
+                <Divider />
+                <MenuItem
+                  onClick={() => {
+                    handleCloseMenu(setViewMenuAnchor);
+                    onOpenSettings();
+                  }}
+                >
+                  {t.preferences}
+                </MenuItem>
+              </>
+            )}
           </Menu>
           <Divider
             orientation="vertical"
@@ -334,6 +354,7 @@ export function IdeNavbar({
             redoCount={redoCount}
             onUndo={onUndo || (() => {})}
             onRedo={onRedo || (() => {})}
+            disabled={isEditorReadOnly}
           />
         </Stack>
       </Stack>
@@ -384,10 +405,10 @@ export function IdeNavbar({
         <Tooltip
           title={
             !isConnected || saveStatus === 'offline'
-              ? 'Desconectado da rede. O editor está operando em modo somente leitura até a reconexão.'
+              ? t.offlineStatusTooltip
               : lastSavedAt
-                ? `Última sincronização com PostgreSQL: ${lastSavedAt}`
-                : 'Sincronizado via WebSocket'
+                ? `${t.lastSyncTooltip}: ${lastSavedAt}`
+                : t.syncedTooltip
           }
           arrow
         >
@@ -399,7 +420,7 @@ export function IdeNavbar({
                   component="span"
                   sx={{ fontSize: '0.7rem', color: '#ef4444', fontWeight: 600 }}
                 >
-                  Offline
+                  {t.offline}
                 </Typography>
               </>
             )}
@@ -407,7 +428,7 @@ export function IdeNavbar({
               <>
                 <Clock size={12} style={{ color: '#f59e0b' }} />
                 <Typography component="span" sx={{ fontSize: '0.7rem', color: 'text.secondary' }}>
-                  Salvando...
+                  {t.saving}
                 </Typography>
               </>
             )}
@@ -415,7 +436,7 @@ export function IdeNavbar({
               <>
                 <Check size={12} style={{ color: 'var(--mui-palette-primary-main)' }} />
                 <Typography component="span" sx={{ fontSize: '0.7rem', color: 'text.secondary' }}>
-                  Salvo
+                  {t.synced}
                 </Typography>
               </>
             )}
@@ -423,7 +444,7 @@ export function IdeNavbar({
               <>
                 <Clock size={12} style={{ color: '#f59e0b' }} />
                 <Typography component="span" sx={{ fontSize: '0.7rem', color: 'text.secondary' }}>
-                  Aguardando debounce...
+                  {t.pending}
                 </Typography>
               </>
             )}
@@ -444,7 +465,7 @@ export function IdeNavbar({
             gap: 0.25,
           }}
         >
-          <Tooltip title="Visualização Dividida (Editor + PDF)" arrow>
+          <Tooltip title={t.splitScreen} arrow>
             <IconButton
               size="small"
               onClick={() => onLayoutChange('split')}
@@ -461,7 +482,7 @@ export function IdeNavbar({
             </IconButton>
           </Tooltip>
 
-          <Tooltip title="Apenas Editor" arrow>
+          <Tooltip title={t.editorOnly} arrow>
             <IconButton
               size="small"
               onClick={() => onLayoutChange('editor')}
@@ -478,7 +499,7 @@ export function IdeNavbar({
             </IconButton>
           </Tooltip>
 
-          <Tooltip title="Apenas PDF" arrow>
+          <Tooltip title={t.pdfOnly} arrow>
             <IconButton
               size="small"
               onClick={() => onLayoutChange('pdf')}
@@ -497,7 +518,7 @@ export function IdeNavbar({
         </Box>
 
         {/* Botão de Histórico */}
-        <Tooltip title="Histórico de alterações e Snapshots" arrow>
+        <Tooltip title={t.history} arrow>
           <Button
             size="small"
             variant={showHistory ? 'outlined' : 'text'}
@@ -512,12 +533,12 @@ export function IdeNavbar({
               borderColor: 'divider',
             }}
           >
-            Histórico ({snapshotsCount})
+            {t.history} ({snapshotsCount})
           </Button>
         </Tooltip>
 
         {/* Botão de Review (Estilo Overleaf) */}
-        <Tooltip title="Painel de Review e Comentários" arrow>
+        <Tooltip title={t.review} arrow>
           <Button
             size="small"
             variant={showReview ? 'contained' : 'text'}
@@ -537,12 +558,35 @@ export function IdeNavbar({
               },
             }}
           >
-            Review ({commentsCount || 0})
+            {t.review} ({commentsCount || 0})
           </Button>
         </Tooltip>
+        {onOpenSettings && (
+          <Tooltip title={t.settings} arrow>
+            <IconButton
+              size="small"
+              aria-label={t.settings}
+              onClick={onOpenSettings}
+              sx={{
+                width: 26,
+                height: 26,
+                borderRadius: 1,
+                color: 'text.secondary',
+                border: 1,
+                borderColor: 'divider',
+                '&:hover': {
+                  color: 'text.primary',
+                  backgroundColor: 'action.hover',
+                },
+              }}
+            >
+              <Settings size={14} />
+            </IconButton>
+          </Tooltip>
+        )}
         {isReviewer && (
           <Chip
-            label="🔒 Modo Revisão (Leitura)"
+            label={t.readOnlyBadge}
             size="small"
             color="secondary"
             sx={{

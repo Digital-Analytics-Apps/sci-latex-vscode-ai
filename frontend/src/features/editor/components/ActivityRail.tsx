@@ -1,9 +1,11 @@
-import { FolderTree, History, MessageSquare, Moon, Search, Settings, Sun } from 'lucide-react';
+import Badge from '@mui/material/Badge';
 import Box from '@mui/material/Box';
+import IconButton from '@mui/material/IconButton';
 import Stack from '@mui/material/Stack';
 import Tooltip from '@mui/material/Tooltip';
-import IconButton from '@mui/material/IconButton';
-import Badge from '@mui/material/Badge';
+import { FolderTree, History, MessageSquare, Moon, Search, Settings, Sun } from 'lucide-react';
+import { UiLanguage } from '../../../types/settings';
+import { getTranslations } from '../../../utils/i18n';
 
 export type ActiveSidebarPanel = 'files' | 'search' | 'history' | 'review' | null;
 
@@ -15,6 +17,7 @@ export interface ActivityRailProps {
   onOpenSettings?: () => void;
   snapshotsCount?: number;
   commentsCount?: number;
+  uiLanguage?: UiLanguage;
 }
 
 export function ActivityRail({
@@ -25,7 +28,10 @@ export function ActivityRail({
   onOpenSettings,
   snapshotsCount = 0,
   commentsCount = 0,
+  uiLanguage = 'pt-BR',
 }: ActivityRailProps) {
+  const t = getTranslations(uiLanguage).activityRail;
+
   const handlePanelClick = (panel: ActiveSidebarPanel) => {
     if (activePanel === panel) {
       onSelectPanel(null); // Fecha se já estiver aberto
@@ -37,25 +43,25 @@ export function ActivityRail({
   const topItems = [
     {
       id: 'files' as const,
-      label: 'Arquivos do Projeto',
+      label: t.files,
       icon: FolderTree,
       badge: 0,
     },
     {
       id: 'review' as const,
-      label: 'Review & Comentários',
+      label: t.review,
       icon: MessageSquare,
       badge: commentsCount > 0 ? commentsCount : 0,
     },
     {
       id: 'search' as const,
-      label: 'Buscar no Projeto',
+      label: t.search,
       icon: Search,
       badge: 0,
     },
     {
       id: 'history' as const,
-      label: 'Histórico & Snapshots',
+      label: t.history,
       icon: History,
       badge: snapshotsCount > 0 ? snapshotsCount : 0,
     },
@@ -154,15 +160,11 @@ export function ActivityRail({
 
       {/* Bottom Group: Tema & Configurações */}
       <Stack spacing={0.5} sx={{ alignItems: 'center', width: '100%' }}>
-        <Tooltip
-          title={themeMode === 'dark' ? 'Modo Claro' : 'Modo Escuro'}
-          placement="right"
-          arrow
-        >
+        <Tooltip title={themeMode === 'dark' ? t.themeLight : t.themeDark} placement="right" arrow>
           <IconButton
             size="small"
             onClick={onToggleTheme}
-            aria-label="Alternar Tema"
+            aria-label={themeMode === 'dark' ? t.themeLight : t.themeDark}
             sx={{
               width: 34,
               height: 34,
@@ -177,11 +179,11 @@ export function ActivityRail({
           </IconButton>
         </Tooltip>
 
-        <Tooltip title="Configurações LaTeX" placement="right" arrow>
+        <Tooltip title={t.settings} placement="right" arrow>
           <IconButton
             size="small"
             onClick={onOpenSettings}
-            aria-label="Configurações"
+            aria-label={t.settings}
             sx={{
               width: 34,
               height: 34,

@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { WS_BASE } from '../../../constants/api.constants';
 import { useNetworkStatus } from '../../../context/NetworkStatusContext';
+import { EditorService } from '../services/editor.service';
 import {
+  ClientWsMessage,
   Collaborator,
   CollabUpdateJSON,
-  DeltaOperation,
   DocumentData,
   DocumentSnapshot,
+  PersistenceAckPayload,
   RemoteCursor,
   ReviewComment,
+  ServerWsMessage,
   SnapshotRestoredPayload,
 } from '../types/collab.types';
 
@@ -17,34 +20,48 @@ export interface UseCollabWebSocketProps {
   userId: string;
   userName: string;
   activeFile: string;
-  onRemoteDelta: (delta: DeltaOperation, file: string, version: number) => void;
-  onRemoteCollabUpdates?: (file: string, version: number, updates: CollabUpdateJSON[]) => void;
+  onRemoteCollabUpdates?: (
+    file: string,
+    fromVersion: number,
+    version: number,
+    epoch: string,
+    updates: CollabUpdateJSON[],
+    status?: 'pending_debounce' | 'synced'
+  ) => void;
+  onResyncRequired?: (file: string, content: string, version: number, epoch: string) => void;
   onSyncInit: (
     document: DocumentData,
     collaborators: Collaborator[],
-    comments?: ReviewComment[],
-    collabVersion?: number,
+    comments: ReviewComment[] | undefined,
+    collabVersion: number,
+    collabEpoch: string,
     fileVersions?: Record<string, number>
   ) => void;
   onSnapshotSaved: (snapshot: DocumentSnapshot, time: string) => void;
+  onPersistenceAck?: (payload: PersistenceAckPayload) => void;
   onSnapshotRestored?: (payload: SnapshotRestoredPayload) => void;
-  onReconcileSync?: (file: string, content: string, version: number) => void;
+  onReconcileSync?: (file: string, content: string, version: number, epoch?: string) => void;
+  onFileContentUpdated?: (file: string, content: string, version: number, epoch: string) => void;
   onCommentAdded?: (comment: ReviewComment) => void;
   onCommentRepliedOrResolved?: (comment: ReviewComment) => void;
   onCommentDeleted?: (commentId: string) => void;
 }
+
+const MAX_RECONNECT_DELAY_MS = 30000;
 
 export function useCollabWebSocket({
   documentId,
   userId,
   userName,
   activeFile,
-  onRemoteDelta,
   onRemoteCollabUpdates,
+  onResyncRequired,
   onSyncInit,
   onSnapshotSaved,
+  onPersistenceAck,
   onSnapshotRestored,
   onReconcileSync,
+  onFileContentUpdated,
   onCommentAdded,
   onCommentRepliedOrResolved,
   onCommentDeleted,
@@ -56,6 +73,7 @@ export function useCollabWebSocket({
   }, [isOnline]);
 
   const [isConnected, setIsConnected] = useState(false);
+  const isConnectedRef = useRef(false);
   const [collaborators, setCollaborators] = useState<Collaborator[]>([]);
   const [remoteCursors, setRemoteCursors] = useState<Map<string, RemoteCursor>>(new Map());
   const [activeEditor, setActiveEditor] = useState<{
@@ -63,10 +81,14 @@ export function useCollabWebSocket({
     color: string;
     action: string;
   } | null>(null);
-  const activeEditorTimeoutRef = useRef<number | null>(null);
+
+  const activeEditorTimeoutRef = useRef<ReturnType<typeof window.setTimeout> | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const messageQueueRef = useRef<string[]>([]);
   const connectRef = useRef<(() => void) | null>(null);
+  const retryCountRef = useRef(0);
+  const leaseDeniedCountRef = useRef(0);
+  const isSyncedSessionRef = useRef(false);
 
   const activeFileRef = useRef(activeFile);
   useEffect(() => {
@@ -74,24 +96,28 @@ export function useCollabWebSocket({
   }, [activeFile]);
 
   const callbacksRef = useRef({
-    onRemoteDelta,
     onRemoteCollabUpdates,
+    onResyncRequired,
     onSyncInit,
     onSnapshotSaved,
+    onPersistenceAck,
     onSnapshotRestored,
     onReconcileSync,
+    onFileContentUpdated,
     onCommentAdded,
     onCommentRepliedOrResolved,
     onCommentDeleted,
   });
   useEffect(() => {
     callbacksRef.current = {
-      onRemoteDelta,
       onRemoteCollabUpdates,
+      onResyncRequired,
       onSyncInit,
       onSnapshotSaved,
+      onPersistenceAck,
       onSnapshotRestored,
       onReconcileSync,
+      onFileContentUpdated,
       onCommentAdded,
       onCommentRepliedOrResolved,
       onCommentDeleted,
@@ -100,13 +126,39 @@ export function useCollabWebSocket({
 
   useEffect(() => {
     let isDisposed = false;
-    let reconnectTimer: number | undefined;
+    let reconnectTimer: ReturnType<typeof window.setTimeout> | undefined;
 
-    const connect = () => {
+    const scheduleReconnect = () => {
       if (isDisposed || !isOnlineRef.current) return;
-      const token = localStorage.getItem('token') || '';
-      const tokenParam = token ? `&token=${encodeURIComponent(token)}` : '';
-      const wsUrl = `${WS_BASE}/ws/documents/${documentId}?userId=${userId}&userName=${encodeURIComponent(userName)}${tokenParam}`;
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+      }
+      const baseDelay = Math.min(MAX_RECONNECT_DELAY_MS, 1000 * 2 ** retryCountRef.current);
+      const jitter = Math.floor(Math.random() * 500);
+      retryCountRef.current = Math.min(retryCountRef.current + 1, 6);
+
+      reconnectTimer = window.setTimeout(() => {
+        if (!isDisposed && isOnlineRef.current) {
+          void connect();
+        }
+      }, baseDelay + jitter);
+    };
+
+    const connect = async () => {
+      if (isDisposed || !isOnlineRef.current) return;
+
+      let ticketQuery: string;
+      try {
+        const { ticket } = await EditorService.issueWsTicket({ documentId });
+        if (isDisposed || !isOnlineRef.current) return;
+        ticketQuery = `ticket=${encodeURIComponent(ticket)}&`;
+      } catch (err) {
+        console.warn('[Collab WS] Falha ao obter ticket efêmero:', err);
+        scheduleReconnect();
+        return;
+      }
+
+      const wsUrl = `${WS_BASE}/ws/documents/${documentId}?${ticketQuery}userName=${encodeURIComponent(userName)}`;
       const ws = new WebSocket(wsUrl);
       socketRef.current = ws;
 
@@ -115,34 +167,48 @@ export function useCollabWebSocket({
           ws.close();
           return;
         }
+        isConnectedRef.current = true;
         setIsConnected(true);
-
-        while (messageQueueRef.current.length > 0) {
-          const queued = messageQueueRef.current.shift();
-          if (queued && ws.readyState === WebSocket.OPEN) {
-            ws.send(queued);
-          }
-        }
       };
-      ws.onmessage = (event) => {
+
+      ws.onmessage = (event: MessageEvent<string>) => {
         try {
-          const msg = JSON.parse(event.data);
+          const msg = JSON.parse(event.data) as ServerWsMessage;
           switch (msg.type) {
-            case 'SYNC_INIT':
+            case 'SYNC_INIT': {
+              retryCountRef.current = 0;
+              leaseDeniedCountRef.current = 0;
+              isSyncedSessionRef.current = true;
               setCollaborators(msg.collaborators);
               callbacksRef.current.onSyncInit(
                 msg.document,
                 msg.collaborators,
                 msg.comments,
                 msg.version,
+                msg.collabEpoch,
                 msg.fileVersions
               );
+
+              // Drena apenas mensagens não-OT enfileiradas (ex: comentários) após SYNC_INIT
+              while (messageQueueRef.current.length > 0) {
+                const queued = messageQueueRef.current.shift();
+                if (queued && ws.readyState === WebSocket.OPEN) {
+                  ws.send(queued);
+                }
+              }
               break;
+            }
 
             case 'PULL_UPDATES_RESPONSE': {
-              const targetFile: string = msg.file || activeFileRef.current;
-              const updates: CollabUpdateJSON[] = msg.updates || [];
-              callbacksRef.current.onRemoteCollabUpdates?.(targetFile, msg.version, updates);
+              const targetFile = msg.file || activeFileRef.current;
+              callbacksRef.current.onRemoteCollabUpdates?.(
+                targetFile,
+                msg.fromVersion ?? 0,
+                msg.version,
+                msg.epoch,
+                msg.updates || [],
+                msg.status
+              );
               if (
                 msg.author &&
                 msg.author.userId !== userId &&
@@ -153,11 +219,25 @@ export function useCollabWebSocket({
                   color: msg.author.color,
                   action: `digitou em ${targetFile}`,
                 });
-                clearTimeout(activeEditorTimeoutRef.current ?? undefined);
-                activeEditorTimeoutRef.current = setTimeout(() => {
+                if (activeEditorTimeoutRef.current !== null) {
+                  window.clearTimeout(activeEditorTimeoutRef.current);
+                }
+                activeEditorTimeoutRef.current = window.setTimeout(() => {
                   setActiveEditor(null);
+                  activeEditorTimeoutRef.current = null;
                 }, 2500);
               }
+              break;
+            }
+
+            case 'RESYNC_REQUIRED': {
+              const targetFile = msg.file || activeFileRef.current;
+              callbacksRef.current.onResyncRequired?.(
+                targetFile,
+                msg.content,
+                msg.version,
+                msg.epoch
+              );
               break;
             }
 
@@ -193,52 +273,32 @@ export function useCollabWebSocket({
               break;
             }
 
-            case 'DELTA_BROADCAST': {
-              const op: DeltaOperation = msg.operation;
-              const targetFile: string = msg.file || activeFileRef.current;
-              callbacksRef.current.onRemoteDelta(op, targetFile, msg.version);
-              if (msg.author && msg.author.userId !== userId) {
-                const newPos = op.position + (op.text ? op.text.length : 0);
-                setRemoteCursors((prev) => {
-                  const map = new Map(prev);
-                  map.set(msg.author.userId, {
-                    userId: msg.author.userId,
-                    userName: msg.author.userName,
-                    color: msg.author.color,
-                    position: newPos,
-                    file: targetFile,
-                    lastActive: Date.now(),
-                  });
-                  return map;
-                });
-
-                if (targetFile === activeFileRef.current) {
-                  setActiveEditor({
-                    userName: msg.author.userName,
-                    color: msg.author.color,
-                    action:
-                      op.type === 'insert' ? `digitou em ${targetFile}` : `apagou em ${targetFile}`,
-                  });
-                  clearTimeout(activeEditorTimeoutRef.current ?? undefined);
-                  activeEditorTimeoutRef.current = setTimeout(() => {
-                    setActiveEditor(null);
-                  }, 2500);
-                }
-              }
-              break;
-            }
-
             case 'SNAPSHOT_SAVED':
               callbacksRef.current.onSnapshotSaved(msg.snapshot, msg.time);
               break;
 
             case 'RECONCILE_SYNC': {
               const targetFile = msg.file || activeFileRef.current;
-              callbacksRef.current.onReconcileSync?.(targetFile, msg.content, msg.version);
+              callbacksRef.current.onReconcileSync?.(
+                targetFile,
+                msg.content,
+                msg.version,
+                msg.epoch
+              );
               break;
             }
 
+            case 'FILE_CONTENT_UPDATED':
+              callbacksRef.current.onFileContentUpdated?.(
+                msg.file,
+                msg.content,
+                msg.version,
+                msg.epoch
+              );
+              break;
+
             case 'PERSISTENCE_ACK':
+              callbacksRef.current.onPersistenceAck?.(msg);
               break;
 
             case 'SNAPSHOT_RESTORED':
@@ -257,20 +317,36 @@ export function useCollabWebSocket({
             case 'COMMENT_DELETED':
               callbacksRef.current.onCommentDeleted?.(msg.commentId);
               break;
+
+            case 'ERROR':
+              console.warn(`[Collab WS Error] ${msg.code || 'ERROR'}: ${msg.message}`);
+              break;
           }
         } catch (err) {
           console.error('[Collab WS] Erro ao processar mensagem:', err);
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
+        isConnectedRef.current = false;
+        isSyncedSessionRef.current = false;
         setIsConnected(false);
-        if (!isDisposed && isOnlineRef.current) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = setTimeout(() => {
-            if (isOnlineRef.current) connect();
-          }, 2000);
+        // Não reconecta em loop quando o servidor rejeitou explicitamente por auth/permissão
+        if (event.code === 4001 || event.code === 4003 || event.code === 4004) {
+          return;
         }
+        if (event.code === 4009) {
+          leaseDeniedCountRef.current += 1;
+          if (leaseDeniedCountRef.current > 10) {
+            console.error(
+              '[Collab WS] Limite de tentativas após erro 4009 atingido; interrompendo reconexão.'
+            );
+            return;
+          }
+        } else {
+          leaseDeniedCountRef.current = 0;
+        }
+        scheduleReconnect();
       };
 
       ws.onerror = (err) => {
@@ -278,88 +354,110 @@ export function useCollabWebSocket({
       };
     };
 
-    connectRef.current = connect;
+    connectRef.current = () => {
+      void connect();
+    };
     if (isOnlineRef.current) {
-      connect();
+      void connect();
     }
 
     return () => {
       isDisposed = true;
       connectRef.current = null;
-      clearTimeout(reconnectTimer);
+      isConnectedRef.current = false;
+      isSyncedSessionRef.current = false;
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (activeEditorTimeoutRef.current !== null) {
+        window.clearTimeout(activeEditorTimeoutRef.current);
+        activeEditorTimeoutRef.current = null;
+      }
       if (socketRef.current) {
         socketRef.current.close();
+        socketRef.current = null;
       }
     };
   }, [documentId, userId, userName]);
 
-  // Reage imediatamente a mudanças de conectividade de rede (online/offline)
   useEffect(() => {
     if (!isOnline) {
+      isConnectedRef.current = false;
+      isSyncedSessionRef.current = false;
       setIsConnected(false);
       if (socketRef.current) {
         try {
           socketRef.current.close();
         } catch {
-          // Socket fechado
+          // Socket já fechado
         }
       }
-    } else {
-      if (!socketRef.current || socketRef.current.readyState === WebSocket.CLOSED) {
-        connectRef.current?.();
-      }
+    } else if (!socketRef.current || socketRef.current.readyState === WebSocket.CLOSED) {
+      connectRef.current?.();
     }
   }, [isOnline]);
 
-  const safeSend = useCallback(
-    (payload: unknown) => {
-      const raw = JSON.stringify(payload);
-      if (isOnline && socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-        socketRef.current.send(raw);
-      } else {
-        messageQueueRef.current.push(raw);
-      }
-    },
-    [isOnline]
-  );
+  const sendImmediate = useCallback((payload: ClientWsMessage): boolean => {
+    if (
+      isOnlineRef.current &&
+      socketRef.current &&
+      socketRef.current.readyState === WebSocket.OPEN
+    ) {
+      socketRef.current.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }, []);
 
-  const sendDelta = useCallback(
-    (file: string, delta: Omit<DeltaOperation, 'userId' | 'userName' | 'timestamp'>) => {
-      safeSend({
-        type: 'APPLY_DELTA',
-        file,
-        delta,
-      });
+  const sendQueued = useCallback(
+    (payload: ClientWsMessage): void => {
+      if (isSyncedSessionRef.current && sendImmediate(payload)) {
+        return;
+      }
+      messageQueueRef.current.push(JSON.stringify(payload));
     },
-    [safeSend]
+    [sendImmediate]
   );
 
   const sendCollabUpdates = useCallback(
-    (file: string, version: number, updates: CollabUpdateJSON[]) => {
-      safeSend({
+    (file: string, version: number, updates: CollabUpdateJSON[], epoch?: string): boolean => {
+      return sendImmediate({
         type: 'PUSH_UPDATES',
         file,
         version,
+        epoch,
         updates,
       });
     },
-    [safeSend]
+    [sendImmediate]
+  );
+
+  const pullUpdates = useCallback(
+    (file: string, version: number, epoch?: string): boolean => {
+      return sendImmediate({
+        type: 'PULL_UPDATES',
+        file,
+        version,
+        epoch,
+      });
+    },
+    [sendImmediate]
   );
 
   const restoreSnapshot = useCallback(
     (snapshotId: string) => {
-      safeSend({
+      sendQueued({
         type: 'RESTORE_SNAPSHOT',
         snapshotId,
       });
     },
-    [safeSend]
+    [sendQueued]
   );
 
   const sendCursorMove = useCallback(
     (position: number, file: string, selectionStart?: number, selectionEnd?: number) => {
       const targetFile = file || activeFileRef.current || 'main.tex';
-      safeSend({
+      sendImmediate({
         type: 'CURSOR_MOVE',
         position,
         selectionStart,
@@ -367,23 +465,24 @@ export function useCollabWebSocket({
         file: targetFile,
       });
     },
-    [safeSend]
+    [sendImmediate]
   );
 
   const sendRawMessage = useCallback(
-    (payload: unknown) => {
-      safeSend(payload);
+    (payload: ClientWsMessage) => {
+      sendQueued(payload);
     },
-    [safeSend]
+    [sendQueued]
   );
+
   const requestReconcile = useCallback(
     (file?: string) => {
-      safeSend({
+      sendImmediate({
         type: 'REQUEST_RECONCILE',
         file: file || activeFileRef.current,
       });
     },
-    [safeSend]
+    [sendImmediate]
   );
 
   return {
@@ -392,8 +491,8 @@ export function useCollabWebSocket({
     collaborators,
     remoteCursors,
     activeEditor,
-    sendDelta,
     sendCollabUpdates,
+    pullUpdates,
     restoreSnapshot,
     sendCursorMove,
     sendRawMessage,

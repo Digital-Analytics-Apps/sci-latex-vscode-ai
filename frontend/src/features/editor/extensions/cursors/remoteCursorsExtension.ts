@@ -167,15 +167,35 @@ export const remoteCursorsField = StateField.define<RemoteCursorsState>({
   update(state, tr) {
     let cursors = state.cursors;
     let shouldRebuild = false;
+    let cursorsReplaced = false;
 
     for (const effect of tr.effects) {
       if (effect.is(setRemoteCursorsEffect)) {
         cursors = effect.value;
+        cursorsReplaced = true;
         shouldRebuild = true;
       }
     }
 
-    if (shouldRebuild || tr.docChanged) {
+    if (tr.docChanged) {
+      if (!cursorsReplaced && cursors.length > 0) {
+        cursors = cursors.map((cursor) => ({
+          ...cursor,
+          position: tr.changes.mapPos(cursor.position, 1),
+          selectionStart:
+            cursor.selectionStart !== undefined
+              ? tr.changes.mapPos(cursor.selectionStart, 1)
+              : undefined,
+          selectionEnd:
+            cursor.selectionEnd !== undefined
+              ? tr.changes.mapPos(cursor.selectionEnd, -1)
+              : undefined,
+        }));
+      }
+      shouldRebuild = true;
+    }
+
+    if (shouldRebuild) {
       return {
         cursors,
         decorations: buildCursorDecorations(cursors, tr.newDoc),
