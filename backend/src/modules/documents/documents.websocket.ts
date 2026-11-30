@@ -9,7 +9,7 @@ import {
   redisService,
   RedisService,
 } from '../../infra/redis/redis.service';
-import { DocumentSnapshot, WsClientMessageSchema } from './documents.schema';
+import { WsClientMessageSchema } from './documents.schema';
 import {
   CollabEpochMismatchError,
   CollabOwnershipLostError,
@@ -193,6 +193,24 @@ export const documentsWebSocketPlugin: FastifyPluginAsyncZod<
     });
   });
 
+  const unsubscribeSnapshotSaved = service.onSnapshotSaved(({ documentId: docId, snapshot }) => {
+    broadcastToRoom(docId, {
+      type: 'SNAPSHOT_SAVED',
+      snapshot,
+      version: snapshot.version,
+      time: new Date().toLocaleTimeString(),
+    });
+  });
+
+  const unsubscribePersistence = service.onPersistenceConfirmed((event) => {
+    broadcastToRoom(event.documentId, {
+      type: 'PERSISTENCE_ACK',
+      ...(event.snapshotId ? { snapshotId: event.snapshotId } : {}),
+      version: event.version,
+      timestamp: event.timestamp,
+    });
+  });
+
   const evictInterval = setInterval(
     () => {
       service
@@ -206,6 +224,8 @@ export const documentsWebSocketPlugin: FastifyPluginAsyncZod<
 
   fastify.addHook('onClose', async () => {
     unsubscribeFileUpdates();
+    unsubscribeSnapshotSaved();
+    unsubscribePersistence();
     clearInterval(evictInterval);
     for (const hb of leaseHeartbeats.values()) {
       clearInterval(hb);
@@ -288,83 +308,162 @@ export const documentsWebSocketPlugin: FastifyPluginAsyncZod<
         return;
       }
 
-      const existingRoom = documentRooms.get(documentId);
-      const isFirstClientInRoom = !existingRoom;
+      // Serializa abertura da sala + aquisição de lease Redis + geração PG + hidratação inicial
+      // sob withDocumentLock(documentId) para evitar duplo incremento de ownerGeneration ou colisão de cor/epoch
+      // quando múltiplos coautores/abas conectam simultaneamente à sala vazia.
+      const joinOutcome = await service.withDocumentLock(documentId, async () => {
+        if (socket.readyState !== 1) {
+          return { status: 'closed' as const };
+        }
 
-      // Adquire lease no Redis ANTES de aceitar escrita na sala para prevenir split-brain entre pods
-      if (isFirstClientInRoom) {
-        try {
-          const lease = await redis.acquireDocumentLease(documentId, POD_ID, 15, POD_INTERNAL_URL);
-          if (!lease.acquired) {
-            const isAlreadyRelayed = Boolean(req.headers['x-scia-relayed-from']);
-            if (
-              !isAlreadyRelayed &&
-              lease.ownerInternalUrl &&
-              lease.ownerId !== POD_ID &&
-              lease.ownerId !== 'redis-unavailable' &&
-              lease.ownerId !== 'redis-error'
-            ) {
-              console.log(
-                `[Collab WS Relay] Encaminhando conexão do documento ${documentId} para Pod Dono ${lease.ownerId} (${lease.ownerInternalUrl}).`
-              );
-              relayWebSocketToOwnerPod(
-                socket,
-                documentId,
-                lease.ownerInternalUrl,
-                rawToken,
-                queryUserName
-              );
-              return;
-            }
+        const currentRoom = documentRooms.get(documentId);
+        const isFirstClientInRoom = !currentRoom || currentRoom.size === 0;
 
-            console.warn(
-              `[Collab WS Routing] Documento ${documentId} pertence ao Pod ${lease.ownerId}. Rejeitando conexão neste Pod (${POD_ID}) para evitar split-brain.`
+        if (isFirstClientInRoom) {
+          try {
+            const lease = await redis.acquireDocumentLease(
+              documentId,
+              POD_ID,
+              15,
+              POD_INTERNAL_URL
             );
-            sendJson(socket, {
-              type: 'ERROR',
-              code: 'POD_LEASE_HELD',
-              message: `Sessão ativa hospedada no pod ${lease.ownerId}. Reconecte para roteamento.`,
-            });
-            socket.close(4009, 'Document Hosted On Another Pod');
-            return;
+            if (!lease.acquired) {
+              return { status: 'lease_denied' as const, lease };
+            }
+            const pgGeneration = await service.acquireDocumentOwnership(documentId);
+            const doc = await service.getDocument(documentId);
+            service.setDocumentOwnerGeneration(documentId, pgGeneration);
+            console.log(
+              `[Collab WS Fencing] 👑 Pod ${POD_ID} assumiu titularidade do documento ${documentId} (Geração PG: ${pgGeneration}, Redis: ${lease.generation})`
+            );
+
+            const color = USER_COLORS[0];
+            const joinedClient: ClientMeta = {
+              ws: socket,
+              userId,
+              userName,
+              documentId,
+              color,
+              role: access.effectiveRole,
+              isReadOnly: access.isReadOnly,
+            };
+            const roomSet = currentRoom ?? new Set<ClientMeta>();
+            roomSet.add(joinedClient);
+            documentRooms.set(documentId, roomSet);
+
+            return {
+              status: 'joined' as const,
+              client: joinedClient,
+              doc,
+              comments: service.getComments(documentId),
+              version: service.getCollabVersion(documentId, doc.mainEntryPath),
+              collabEpoch: doc.collabEpoch || service.getCollabEpoch(documentId) || '',
+              fileVersions: service.getAllCollabVersions(documentId),
+            };
+          } catch (err: unknown) {
+            console.error(`[Collab WS Lease/Ownership Error]:`, err);
+            await redis.releaseDocumentLease(documentId, POD_ID).catch(() => undefined);
+            return { status: 'ownership_failed' as const };
           }
-          const pgGeneration = await service.withDocumentLock(documentId, () =>
-            service.acquireDocumentOwnership(documentId)
-          );
-          console.log(
-            `[Collab WS Fencing] 👑 Pod ${POD_ID} assumiu titularidade do documento ${documentId} (Geração PG: ${pgGeneration}, Redis: ${lease.generation})`
-          );
+        }
+
+        try {
+          const doc = await service.getDocument(documentId);
+          const usedColors = new Set(Array.from(currentRoom).map((c) => c.color));
+          const availableColor = USER_COLORS.find((col) => !usedColors.has(col));
+          const color =
+            availableColor || USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)];
+
+          const joinedClient: ClientMeta = {
+            ws: socket,
+            userId,
+            userName,
+            documentId,
+            color,
+            role: access.effectiveRole,
+            isReadOnly: access.isReadOnly,
+          };
+          currentRoom.add(joinedClient);
+
+          return {
+            status: 'joined' as const,
+            client: joinedClient,
+            doc,
+            comments: service.getComments(documentId),
+            version: service.getCollabVersion(documentId, doc.mainEntryPath),
+            collabEpoch: doc.collabEpoch || service.getCollabEpoch(documentId) || '',
+            fileVersions: service.getAllCollabVersions(documentId),
+          };
         } catch (err: unknown) {
-          console.error(`[Collab WS Lease/Ownership Error]:`, err);
-          await redis.releaseDocumentLease(documentId, POD_ID).catch(() => undefined);
-          sendJson(socket, {
-            type: 'ERROR',
-            code: 'OWNERSHIP_FAILED',
-            message: 'Falha ao assumir titularidade do documento.',
-          });
-          socket.close(1011, 'Ownership Acquisition Failed');
+          const error = err instanceof Error ? err.message : String(err);
+          return { status: 'doc_error' as const, error };
+        }
+      });
+
+      if (joinOutcome.status === 'closed') {
+        return;
+      }
+
+      if (joinOutcome.status === 'lease_denied') {
+        const { lease } = joinOutcome;
+        const isAlreadyRelayed = Boolean(req.headers['x-scia-relayed-from']);
+        if (
+          !isAlreadyRelayed &&
+          lease.ownerInternalUrl &&
+          lease.ownerId !== POD_ID &&
+          lease.ownerId !== 'redis-unavailable' &&
+          lease.ownerId !== 'redis-error'
+        ) {
+          console.log(
+            `[Collab WS Relay] Encaminhando conexão do documento ${documentId} para Pod Dono ${lease.ownerId} (${lease.ownerInternalUrl}).`
+          );
+          relayWebSocketToOwnerPod(
+            socket,
+            documentId,
+            lease.ownerInternalUrl,
+            rawToken,
+            queryUserName
+          );
           return;
         }
+
+        console.warn(
+          `[Collab WS Routing] Documento ${documentId} pertence ao Pod ${lease.ownerId}. Rejeitando conexão neste Pod (${POD_ID}) para evitar split-brain.`
+        );
+        sendJson(socket, {
+          type: 'ERROR',
+          code: 'POD_LEASE_HELD',
+          message: `Sessão ativa hospedada no pod ${lease.ownerId}. Reconecte para roteamento.`,
+        });
+        socket.close(4009, 'Document Hosted On Another Pod');
+        return;
       }
 
-      const usedColors = new Set(existingRoom ? Array.from(existingRoom).map((c) => c.color) : []);
-      const availableColor = USER_COLORS.find((col) => !usedColors.has(col));
-      const color = availableColor || USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)];
-
-      const client: ClientMeta = {
-        ws: socket,
-        userId,
-        userName,
-        documentId,
-        color,
-        role: access.effectiveRole,
-        isReadOnly: access.isReadOnly,
-      };
-
-      if (!documentRooms.has(documentId)) {
-        documentRooms.set(documentId, new Set());
+      if (joinOutcome.status === 'ownership_failed') {
+        sendJson(socket, {
+          type: 'ERROR',
+          code: 'OWNERSHIP_FAILED',
+          message: 'Falha ao assumir titularidade do documento.',
+        });
+        socket.close(1011, 'Ownership Acquisition Failed');
+        return;
       }
-      documentRooms.get(documentId)!.add(client);
+
+      if (joinOutcome.status === 'doc_error') {
+        sendJson(socket, { type: 'ERROR', message: joinOutcome.error });
+        socket.close();
+        return;
+      }
+
+      const {
+        client,
+        doc,
+        comments,
+        version: initialCollabVersion,
+        collabEpoch: initialEpoch,
+        fileVersions,
+      } = joinOutcome;
+      const { color } = client;
 
       if (!leaseHeartbeats.has(documentId)) {
         const hb = setInterval(async () => {
@@ -448,20 +547,7 @@ export const documentsWebSocketPlugin: FastifyPluginAsyncZod<
                   message.updates,
                   userId,
                   userName,
-                  (snapshot: DocumentSnapshot) => {
-                    broadcastToRoom(documentId, {
-                      type: 'SNAPSHOT_SAVED',
-                      snapshot,
-                      version: snapshot.version,
-                      time: new Date().toLocaleTimeString(),
-                    });
-                    broadcastToRoom(documentId, {
-                      type: 'PERSISTENCE_ACK',
-                      snapshotId: snapshot.id,
-                      version: snapshot.version,
-                      timestamp: Date.now(),
-                    });
-                  },
+                  undefined,
                   message.epoch
                 );
 
@@ -739,23 +825,30 @@ export const documentsWebSocketPlugin: FastifyPluginAsyncZod<
 
       socket.on('close', async () => {
         const room = documentRooms.get(documentId);
+        let becameEmpty = false;
         if (room) {
           room.delete(client);
-          if (room.size === 0) {
-            documentRooms.delete(documentId);
-            const hb = leaseHeartbeats.get(documentId);
-            if (hb) {
-              clearInterval(hb);
-              leaseHeartbeats.delete(documentId);
-            }
-            try {
-              await service.flushCheckpoint(documentId);
-            } catch (err: unknown) {
-              console.error(`[Collab WS] Falha ao persistir checkpoint final na desconexão:`, err);
-            } finally {
+          becameEmpty = room.size === 0;
+        }
+
+        if (becameEmpty) {
+          try {
+            await service.flushCheckpoint(documentId);
+          } catch (err: unknown) {
+            console.error(`[Collab WS] Falha ao persistir checkpoint final na desconexão:`, err);
+          }
+          await service.withDocumentLock(documentId, async () => {
+            const latestRoom = documentRooms.get(documentId);
+            if (!latestRoom || latestRoom.size === 0) {
+              documentRooms.delete(documentId);
+              const hb = leaseHeartbeats.get(documentId);
+              if (hb) {
+                clearInterval(hb);
+                leaseHeartbeats.delete(documentId);
+              }
               await redis.releaseDocumentLease(documentId).catch(console.error);
             }
-          }
+          });
         }
         console.log(`[Collab WS] 🚪 ${userName} desconectou do documento ${documentId}`);
 
@@ -771,28 +864,19 @@ export const documentsWebSocketPlugin: FastifyPluginAsyncZod<
         });
       });
 
-      try {
-        const doc = await service.getDocument(documentId);
-        const comments = service.getComments(documentId);
-        sendJson(socket, {
-          type: 'SYNC_INIT',
-          document: doc,
-          version: service.getCollabVersion(documentId, doc.mainEntryPath),
-          collabEpoch: doc.collabEpoch || service.getCollabEpoch(documentId) || '',
-          fileVersions: service.getAllCollabVersions(documentId),
-          comments,
-          collaborators: getDocumentClients(documentId).map((c) => ({
-            userId: c.userId,
-            userName: c.userName,
-            color: c.color,
-          })),
-        });
-      } catch (err: unknown) {
-        const error = err instanceof Error ? err.message : String(err);
-        sendJson(socket, { type: 'ERROR', message: error });
-        socket.close();
-        return;
-      }
+      sendJson(socket, {
+        type: 'SYNC_INIT',
+        document: doc,
+        version: initialCollabVersion,
+        collabEpoch: initialEpoch,
+        fileVersions,
+        comments,
+        collaborators: getDocumentClients(documentId).map((c) => ({
+          userId: c.userId,
+          userName: c.userName,
+          color: c.color,
+        })),
+      });
 
       broadcastToRoom(
         documentId,

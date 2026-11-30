@@ -100,7 +100,7 @@ export interface CollabEditorContextValue {
   handlePullUpdates: (file: string, version: number, epoch?: string) => boolean;
   handleDocContentChange: (content: string) => void;
   handleCursorMove: (position: number, selectionStart?: number, selectionEnd?: number) => void;
-  handleManualFlush: () => Promise<void>;
+  handleManualFlush: (label?: string) => Promise<void>;
   handleRestoreSnapshot: (snapshotId: string) => void;
   handleOpenFile: (file: ProjectFile) => Promise<void>;
   handleCloseTab: (fileName: string) => void;
@@ -451,7 +451,7 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
   );
 
   const handleSnapshotSaved = useCallback((snapshot: DocumentSnapshot, time: string) => {
-    setSnapshots((prev) => [snapshot, ...prev]);
+    setSnapshots((prev) => (prev.some((s) => s.id === snapshot.id) ? prev : [snapshot, ...prev]));
     setSaveStatus('synced');
     setLastSavedAt(time);
     setDocumentData((prev) =>
@@ -697,18 +697,21 @@ export function CollabEditorProvider({ documentId, children }: CollabEditorProvi
     [activeFile, sendCursorMove]
   );
 
-  const handleManualFlush = useCallback(async () => {
-    try {
-      const snap = await flushMutation.mutateAsync();
-      if (snap) {
-        setSnapshots((prev) => [snap, ...prev]);
-        setSaveStatus('synced');
-        setLastSavedAt(new Date().toLocaleTimeString());
+  const handleManualFlush = useCallback(
+    async (label?: string) => {
+      try {
+        const snap = await flushMutation.mutateAsync({ label });
+        if (snap) {
+          setSnapshots((prev) => (prev.some((s) => s.id === snap.id) ? prev : [snap, ...prev]));
+          setSaveStatus('synced');
+          setLastSavedAt(new Date().toLocaleTimeString());
+        }
+      } catch (err) {
+        console.error('[Editor] Erro no flush manual:', err);
       }
-    } catch (err) {
-      console.error('[Editor] Erro no flush manual:', err);
-    }
-  }, [flushMutation]);
+    },
+    [flushMutation]
+  );
 
   const handleRestoreSnapshot = useCallback(
     (snapshotId: string) => {

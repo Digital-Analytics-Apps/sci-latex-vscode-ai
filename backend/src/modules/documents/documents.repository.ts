@@ -18,7 +18,7 @@ export interface CheckpointFlushData {
   mainEntryPath: string;
   mainContent: string;
   secondaryFiles?: Array<{ path: string; content: string }>;
-  snapshot: DocumentSnapshot;
+  snapshot?: DocumentSnapshot;
 }
 
 export interface IDocumentsRepository {
@@ -327,47 +327,51 @@ export class PrismaDocumentsRepository implements IDocumentsRepository {
         });
       }
 
-      // 4. Monta o Manifesto Multi-Arquivo JSONB consolidado
-      let manifest: SnapshotManifest;
-      if (snapshot.manifest) {
-        manifest = snapshot.manifest;
-      } else {
-        const allFiles = await tx.projectFile.findMany({
-          where: { projectId: documentId },
+      // 4. Se for marco de histórico (sessão consolidada ou versão manual), grava DocumentSnapshot
+      if (snapshot) {
+        let manifest: SnapshotManifest;
+        if (snapshot.manifest) {
+          manifest = snapshot.manifest;
+        } else {
+          const allFiles = await tx.projectFile.findMany({
+            where: { projectId: documentId },
+          });
+
+          const manifestFiles = allFiles.map((f) => ({
+            path: f.path,
+            type: (f.content !== null && f.content !== undefined ? 'text' : 'binary') as
+              'text' | 'binary',
+            sha256:
+              f.contentHash ||
+              (f.content
+                ? createHash('sha256').update(f.content).digest('hex')
+                : 'hash_unavailable'),
+            storageKey: f.storageKey || undefined,
+            content: f.content !== null && f.content !== undefined ? f.content : undefined,
+          }));
+
+          manifest = {
+            schemaVersion: 1,
+            projectId: documentId,
+            projectVersion: version,
+            mainEntryPath: data.mainEntryPath,
+            files: manifestFiles,
+          };
+        }
+
+        // 5. Cria o snapshot consolidado com manifesto multi-arquivo
+        await tx.documentSnapshot.create({
+          data: {
+            id: snapshot.id,
+            projectId: snapshot.documentId,
+            version: snapshot.version,
+            content: snapshot.content,
+            savedBy: snapshot.savedBy,
+            reason: snapshot.reason,
+            manifest: manifest as unknown as Prisma.InputJsonValue,
+          },
         });
-
-        const manifestFiles = allFiles.map((f) => ({
-          path: f.path,
-          type: (f.content !== null && f.content !== undefined ? 'text' : 'binary') as
-            'text' | 'binary',
-          sha256:
-            f.contentHash ||
-            (f.content ? createHash('sha256').update(f.content).digest('hex') : 'hash_unavailable'),
-          storageKey: f.storageKey || undefined,
-          content: f.content !== null && f.content !== undefined ? f.content : undefined,
-        }));
-
-        manifest = {
-          schemaVersion: 1,
-          projectId: documentId,
-          projectVersion: version,
-          mainEntryPath: data.mainEntryPath,
-          files: manifestFiles,
-        };
       }
-
-      // 5. Cria o snapshot consolidado com manifesto multi-arquivo
-      await tx.documentSnapshot.create({
-        data: {
-          id: snapshot.id,
-          projectId: snapshot.documentId,
-          version: snapshot.version,
-          content: snapshot.content,
-          savedBy: snapshot.savedBy,
-          reason: snapshot.reason,
-          manifest: manifest as unknown as Prisma.InputJsonValue,
-        },
-      });
     });
   }
 
@@ -567,10 +571,37 @@ export class PrismaDocumentsRepository implements IDocumentsRepository {
   }
 
   async getSnapshots(documentId: string): Promise<DocumentSnapshot[]> {
-    const snaps = await prisma.documentSnapshot.findMany({
-      where: { projectId: documentId },
-      orderBy: { createdAt: 'desc' },
-      take: 30,
+    const [recentSnaps, milestoneSnaps] = await Promise.all([
+      prisma.documentSnapshot.findMany({
+        where: { projectId: documentId },
+        orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
+        take: 100,
+      }),
+      prisma.documentSnapshot.findMany({
+        where: {
+          projectId: documentId,
+          OR: [
+            { reason: 'versao_inicial' },
+            { reason: 'manual' },
+            { reason: { startsWith: 'label:' } },
+            { reason: { startsWith: 'rollback_snapshot_' } },
+          ],
+        },
+        orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
+      }),
+    ]);
+
+    const merged = new Map<string, (typeof recentSnaps)[number]>();
+    for (const s of recentSnaps) {
+      merged.set(s.id, s);
+    }
+    for (const s of milestoneSnaps) {
+      merged.set(s.id, s);
+    }
+
+    const snaps = Array.from(merged.values()).sort((a, b) => {
+      if (b.version !== a.version) return b.version - a.version;
+      return b.createdAt.getTime() - a.createdAt.getTime();
     });
 
     return snaps.map((s) => ({

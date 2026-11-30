@@ -68,6 +68,7 @@ export function useCollabWebSocket({
 }: UseCollabWebSocketProps) {
   const { isOnline } = useNetworkStatus();
   const isOnlineRef = useRef(isOnline);
+  const wasOnlineRef = useRef(isOnline);
   useEffect(() => {
     isOnlineRef.current = isOnline;
   }, [isOnline]);
@@ -126,6 +127,8 @@ export function useCollabWebSocket({
 
   useEffect(() => {
     let isDisposed = false;
+    let connectingInFlight = false;
+    let ticketAbortController: AbortController | null = null;
     let reconnectTimer: ReturnType<typeof window.setTimeout> | undefined;
 
     const scheduleReconnect = () => {
@@ -145,17 +148,41 @@ export function useCollabWebSocket({
     };
 
     const connect = async () => {
-      if (isDisposed || !isOnlineRef.current) return;
+      if (isDisposed || !isOnlineRef.current || connectingInFlight) return;
+      if (
+        socketRef.current &&
+        (socketRef.current.readyState === WebSocket.OPEN ||
+          socketRef.current.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
+
+      connectingInFlight = true;
+      const abortController = new AbortController();
+      ticketAbortController = abortController;
 
       let ticketQuery: string;
       try {
-        const { ticket } = await EditorService.issueWsTicket({ documentId });
-        if (isDisposed || !isOnlineRef.current) return;
+        const { ticket } = await EditorService.issueWsTicket({
+          documentId,
+          signal: abortController.signal,
+        });
+        if (isDisposed || abortController.signal.aborted || !isOnlineRef.current) {
+          return;
+        }
         ticketQuery = `ticket=${encodeURIComponent(ticket)}&`;
       } catch (err) {
+        if (isDisposed || abortController.signal.aborted) {
+          return;
+        }
         console.warn('[Collab WS] Falha ao obter ticket efêmero:', err);
         scheduleReconnect();
         return;
+      } finally {
+        connectingInFlight = false;
+        if (ticketAbortController === abortController) {
+          ticketAbortController = null;
+        }
       }
 
       const wsUrl = `${WS_BASE}/ws/documents/${documentId}?${ticketQuery}userName=${encodeURIComponent(userName)}`;
@@ -363,6 +390,8 @@ export function useCollabWebSocket({
 
     return () => {
       isDisposed = true;
+      ticketAbortController?.abort();
+      ticketAbortController = null;
       connectRef.current = null;
       isConnectedRef.current = false;
       isSyncedSessionRef.current = false;
@@ -381,6 +410,9 @@ export function useCollabWebSocket({
   }, [documentId, userId, userName]);
 
   useEffect(() => {
+    const wasOnline = wasOnlineRef.current;
+    wasOnlineRef.current = isOnline;
+
     if (!isOnline) {
       isConnectedRef.current = false;
       isSyncedSessionRef.current = false;
@@ -391,8 +423,12 @@ export function useCollabWebSocket({
         } catch {
           // Socket já fechado
         }
+        socketRef.current = null;
       }
-    } else if (!socketRef.current || socketRef.current.readyState === WebSocket.CLOSED) {
+    } else if (
+      !wasOnline &&
+      (!socketRef.current || socketRef.current.readyState === WebSocket.CLOSED)
+    ) {
       connectRef.current?.();
     }
   }, [isOnline]);

@@ -1,7 +1,7 @@
 # Plano de Implementação: Refatoração e Correção da Feature `/editor` e `@codemirror/collab`
 
-- **Data:** 2026-11-28 (Revisado após Auditoria Técnica do Código Real)
-- **Status:** Fases 1–7 Concluídas (Código e Documentação Alinhados)
+- **Data:** 2026-11-29 (Revisado com Modelo de Histórico em 4 Camadas — Padrão Overleaf)
+- **Status:** Fases 1–8 Concluídas (Código, Testes, Benchmarks, ADR-007 e Spec Alinhados)
 - **Referência Técnica:** [CODE_REVIEW_EDITOR_CODEMIRROR_COLLAB.md](../architecture/analysis/CODE_REVIEW_EDITOR_CODEMIRROR_COLLAB.md)
 - **Especificação & ADR Alinhadas:** [adr-007-collaborative-editor-architecture-scaling.md](../architecture/adrs/adr-007-collaborative-editor-architecture-scaling.md), [collaborative-editor-spec.md](../specs/collaborative-editor-spec.md)
 - **Diretrizes do Projeto:** `.agents/rules/architecture-standards.md`, `.agents/rules/fastify-zod-routes.md`
@@ -32,6 +32,9 @@ Este plano endereça **todos** os problemas identificados no Code Review (Críti
     │
     ▼
 [Fase 7] Correções Pós-Auditoria (@codemirror/collab, 3-Estados & Multi-Pod)   [CONCLUÍDA]
+    │
+    ▼
+[Fase 8] Desacoplamento Autosave (3s) vs. Histórico de Versões (Sessão/Labels) [CONCLUÍDA]
 ```
 
 > `*` Itens com lacunas remanescentes endereçadas na **Fase 7** (`A1`–`A9`).
@@ -415,6 +418,56 @@ Este plano endereça **todos** os problemas identificados no Code Review (Críti
 
 ---
 
+## Fase 8 — Desacoplamento entre Autosave Durável (3s) e Histórico de Versões (Padrão Overleaf)
+
+**Problemas resolvidos:** `H1` (criação de `DocumentSnapshot` e inflação JSONB a cada pausa de 3s / 15s / 50 teclas), `H2` (botão *"Salvar Versão"* retornando `null` quando `pendingOps === 0` após autosave), `H3` (duplicação de snapshot na UI entre resposta REST e WS `SNAPSHOT_SAVED`) e `H4` (ausência de rótulos manuais *Labels* e filtro *Todas | Nomeadas* na `HistorySidebar`).
+
+### Passo 8.1 — Backend: Separar `flushAutosave` silencioso de `DocumentSnapshot` por Sessão & Labels (`H1`, `H2`)
+* **Arquivos:**
+  * `backend/src/modules/documents/documents.schema.ts`
+  * `backend/src/modules/documents/documents.repository.ts`
+  * `backend/src/modules/documents/services/collab-engine.service.ts`
+  * `backend/src/modules/documents/services/document-checkpoint.service.ts`
+  * `backend/src/modules/documents/documents.service.ts`
+  * `backend/src/modules/documents/documents.controller.ts`
+  * `backend/src/modules/documents/documents.routes.ts`
+  * `backend/src/modules/documents/documents.websocket.ts`
+* **Tarefas:**
+  - [x] **`H1` — Autosave silencioso + Timers de Sessão:**
+    - Tornar `CheckpointFlushData.snapshot` opcional em `PrismaDocumentsRepository.saveCheckpoint`: quando omitido, persiste atomicamente `Project.currentVersion` (com fencing `ownerGeneration`) e `ProjectFile` sem inserir em `DocumentSnapshot`.
+    - Nos gatilhos curtos (`3s` inativo, `15s` contínuo, `50` ops), chamar `flushAutosave(documentId)` e emitir `PERSISTENCE_ACK` (`snapshotId` opcional) na sala WS.
+    - Controlar `hasUnsnapshottedChanges` + timers de sessão (`SESSION_SNAPSHOT_IDLE_MS = 5 min`, `SESSION_SNAPSHOT_MAX_WAIT_MS = 30 min`) e fechamento de sala WS / eviction / `SIGTERM` (`flushAllActiveDocs`) para consolidar 1 único `DocumentSnapshot` (`reason: 'session_checkpoint'`) por sessão de escrita.
+  - [x] **`H2` — Versão Manual Nomeada (*Labels*) mesmo com `pendingOps === 0`:**
+    - Aceitar `{ label?: string }` em `POST /documents/:documentId/flush` (`FlushDocumentBodySchema`).
+    - Permitir criação de `DocumentSnapshot` (`reason: label ? 'label:' + label : 'manual'`, `manifest.label`) mesmo quando `pendingOps === 0` ou quando o documento não estiver em `activeDocs`, emitindo `SNAPSHOT_SAVED` para a sala WS.
+
+### Passo 8.2 — Frontend: Rótulos Manuais (*Labels*), Filtro *Todas | Nomeadas* e Deduplicação (`H3`, `H4`)
+* **Arquivos:**
+  * `frontend/src/features/editor/types/collab.types.ts`
+  * `frontend/src/features/editor/services/editor.service.ts`
+  * `frontend/src/features/editor/hooks/useFlushDocumentMutation.ts`
+  * `frontend/src/features/editor/hooks/useCollabWebSocket.ts`
+  * `frontend/src/features/editor/context/CollabEditorContext.tsx`
+  * `frontend/src/features/editor/components/HistorySidebar.tsx`
+* **Tarefas:**
+  - [x] **`H3` — Deduplicação e `PERSISTENCE_ACK` autônomo:**
+    - Aceitar `snapshotId?: string` opcional em `PERSISTENCE_ACK` e atualizar `saveStatus = 'synced'` + `documentData.version` mesmo sem `SNAPSHOT_SAVED`.
+    - Deduplicar inserções em `setSnapshots` por `snapshot.id` em `handleSnapshotSaved` e `handleManualFlush`.
+  - [x] **`H4` — UX estilo Overleaf na `HistorySidebar` & `getSnapshots` com preservação de marcos:**
+    - Adicionar campo compacto de rótulo opcional ao clicar em *"Salvar Versão"* (ex.: *"Introdução revisada"*, *"Submissão IEEE"*).
+    - Adicionar filtro **Todas | Nomeadas** e badges diferenciados para versões nomeadas (`label:...`), manuais, sessões consolidadas e versão inicial.
+    - Atualizar `PrismaDocumentsRepository.getSnapshots` para unir até 100 sessões recentes com 100% dos marcos (`versao_inicial`, `manual`, `label:*`, `rollback_snapshot_*`) em vez de truncar cegamente em `take: 30`.
+  - [x] **`H5` — Handshake WS Single-Flight (Frontend) & Abertura Atômica de Sala sob `withDocumentLock` (Backend):**
+    - Em `useCollabWebSocket.ts`, proteger `connect()` com `connectingInFlight` + `AbortController` no `issueWsTicket` e acionar reconexão de rede apenas na transição `offline -> online` (`!wasOnline && isOnline`).
+    - Em `documents.websocket.ts`, serializar checagem de sala vazia, `acquireDocumentLease`, `acquireDocumentOwnership`, `getDocument` e inserção em `documentRooms` sob `withDocumentLock(documentId)`, além de revalidar `latestRoom.size === 0` antes de `releaseDocumentLease` no `close`.
+
+### Passo 8.3 — Testes Automatizados & Revalidação de Benchmarks
+* **Tarefas:**
+  - [x] Adicionar testes unitários validando: autosave silencioso sem inflar `DocumentSnapshot`, consolidação de sessão e criação de versão nomeada com `pendingOps === 0`.
+  - [x] Executar `lint`, `build`, `npm test` (Frontend e Backend) e `npm run benchmarks`.
+
+---
+
 ## Matriz de Rastreabilidade (Problema → Fase)
 
 | ID | Problema Apontado | Fase / Passo |
@@ -441,5 +494,10 @@ Este plano endereça **todos** os problemas identificados no Code Review (Críti
 | **A7** | `evictInactiveDocs` sem lock/sala ativa; `syncSecondaryFileFromRest` gira epoch global sem WS | Fase 7 (Passo 7.3) |
 | **A8** | `sessionAffinity: ClientIP` + `replicas: 2` prende coautores em loop `4009` e dessincroniza REST | Fase 7 (Passo 7.4) |
 | **A9** | `PERSISTENCE_ACK` no-op na UI; status não reflete os 3 estados uniformemente | Fase 7 (Passo 7.4) |
+| **H1** | Autosave de 3s/15s/50 ops cria `DocumentSnapshot` a cada pausa e infla JSONB | Fase 8 (Passo 8.1) |
+| **H2** | Botão *"Salvar Versão"* retorna `null` quando `pendingOps === 0` e não suporta rótulo | Fase 8 (Passo 8.1, 8.2) |
+| **H3** | Duplicação de snapshot na lista entre resposta REST e broadcast WS `SNAPSHOT_SAVED` | Fase 8 (Passo 8.2) |
+| **H4** | Ausência de rótulos de versão (*Labels*), filtro *Todas \| Nomeadas* e corte `take: 30` em marcos | Fase 8 (Passo 8.1, 8.2) |
+| **H5** | Duplo `ws-ticket`/WS no mount e corrida em `isFirstClientInRoom` incrementando `ownerGeneration` 2x | Fase 8 (Passo 8.1, 8.2) |
 | **SOLID** | Violação de SRP/DIP, `architecture-standards.md` e `fastify-zod-routes.md` | Fase 6 (Passo 6.1, 6.2, 6.3) |
 | **Tipagem** | `strict: true` ausente no frontend, `JSON.parse` `any`, `changes: unknown`, casts | Fase 1 (Passo 1.1, 1.2, 1.3) |

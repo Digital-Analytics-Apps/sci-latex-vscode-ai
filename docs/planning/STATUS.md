@@ -2,23 +2,26 @@
 
 **Projeto:** SCIA — Scientific Collaboration and Intelligent Assistance (`sci-latex-vscode`)  
 **Última Atualização:** 29 de Novembro de 2026  
-**Status Geral do Projeto:** 🟢 **Refatoração Canônica do Editor Colaborativo Concluída: `@codemirror/collab` Puro, Distinção dos 3 Estados Arquiteturais, Fencing Incondicional e Suíte de Benchmarks 100% Aprovada.**
-- **Auditoria & Refatoração do Editor Colaborativo (Fases 1 a 7 do PLAN_EDITOR_COLLAB_REFACTOR.md):**
+**Status Geral do Projeto:** 🟢 **Refatoração Canônica do Editor Colaborativo Concluída: `@codemirror/collab` Puro, 3 Estados, Histórico em 4 Camadas (Autosave vs. Snapshots/Labels estilo Overleaf), Fencing Incondicional e Suíte de Benchmarks 100% Aprovada.**
+- **Auditoria & Refatoração do Editor Colaborativo (Fases 1 a 8 do PLAN_EDITOR_COLLAB_REFACTOR.md):**
   1. **Separação Explícita dos 3 Estados Arquiteturais:**
      - **Estado 1 (`getSyncedVersion`):** Versão sincronizada pelo `@codemirror/collab` no cliente (ViewPlugin).
      - **Estado 2 (`ActiveDocState` em RAM):** Atualização aceita pela autoridade única (pod dono) no backend sob lock sequencial por documento e `collabEpoch`.
      - **Estado 3 (`PostgreSQL`):** Checkpoint atômico e durável persistido no banco com Fencing Token (`ownerGeneration`) e `expectedOldVersion`.
-  2. **Motor OT Puro `@codemirror/collab`:**
+  2. **Modelo de Histórico em 4 Camadas (Padrão Overleaf — Fase 8):**
+     - **Autosave Durável Silencioso (`3s` / `15s` / `50` ops):** Persiste `ProjectFile` + `Project.currentVersion` e emite `PERSISTENCE_ACK` sem criar linhas repetidas em `DocumentSnapshot`.
+     - **Snapshots Consolidados de Sessão (`session_checkpoint`) & Versões Nomeadas (*Labels*):** `DocumentSnapshot` só nasce após `5 min` de inatividade, `30 min` contínuos, fechamento de sala WS/`SIGTERM`, ou via *"Salvar Versão"* manual com rótulo opcional (`label:...`, inclusive com `pendingOps === 0`), com filtro *Todas | Nomeadas* na `HistorySidebar`.
+  3. **Motor OT Puro `@codemirror/collab`:**
      - Remoção completa do motor dual legado (`APPLY_DELTA`/`editorStateCache.ts`).
      - Frontend com rebase automático (`rebaseUnconfirmedOverContent`), campos `syncedDocField` e `syncedUpdatesAppliedEffect`, preservação de `unconfirmed` durante resync de abas secundárias e atomicidade em `fetchFileContent`.
-  3. **Proteção Split-Brain & Fencing Token Monotônico:**
+  4. **Proteção Split-Brain & Fencing Token Monotônico:**
      - `PrismaDocumentsRepository.saveCheckpoint` com barreira SQL incondicional (`WHERE "id" = :id AND "ownerGeneration" = :myGen AND "currentVersion" = :expectedOldVersion`).
      - Tratamento estrito de fail-closed no Redis (`REDIS_FAIL_CLOSED=true`), revogação imediata em falhas de lease heartbeat e Pod-to-Pod WS + REST relay entre pods K8s.
-  4. **Suíte Completa de Benchmarks do Editor Aprovada:**
-     - **Teste 1 (Latência OT):** 75/75 operações aceitas entre 5 clientes concorrentes, 0 erros WS, latência p50 de 10.68ms e convergência 100% idêntica.
+  5. **Suíte Completa de Benchmarks do Editor Aprovada:**
+     - **Teste 1 (Latência OT):** 75/75 operações aceitas entre 5 clientes concorrentes, 0 erros WS e convergência 100% idêntica.
      - **Teste 3 (Fencing Split-Brain):** Bloqueio comprovado de pod zumbi e de versão stale no Postgres via `ownerGeneration`.
      - **Teste 2 (Chaos Engineering SIGTERM):** Zero perda de dados entre Estado 2 (RAM) e Estado 3 (PostgreSQL) com migração correta para novo `collabEpoch` no cold start.
-  5. **Métricas Atuais de Testes:** 109/109 testes de backend aprovados (`vitest`), 17/17 testes de frontend aprovados (`vitest`), build do frontend com 0 erros (`tsc -b && vite build`) e containers Docker saudáveis.
+  6. **Métricas Atuais de Testes:** 111/111 testes de backend aprovados (`vitest`), 19/19 testes de frontend aprovados (`vitest`), build do frontend com 0 erros (`tsc -b && vite build`) e containers Docker saudáveis.
 - **Reorganização Estrutural da Documentação (`docs/`):**
   1. **Taxonomia Padronizada:** A raiz de `docs/` foi saneada e organizada em domínios canônicos: `architecture/` (análises, banco e topologia), `product/` (diretrizes e jornadas), `specs/` (pasta única com TRD, design system e features), `planning/` (status, roadmap, planos e discussões), `guides/` (infraestrutura, observabilidade e AIOps) e `assets/` (imagens, mídia e apresentações).
   2. **Unificação e Eliminação de Duplicidades:** Pasta `specs` duplicada removida de `planning/`, mapa mental de literatura incorporado em [`literature-intelligence-spec.md`](../specs/literature-intelligence-spec.md) e guias redundantes de observabilidade consolidados em [`guia-observabilidade.md`](../guides/observability/guia-observabilidade.md).

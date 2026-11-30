@@ -1,26 +1,68 @@
-import { DeltaOperation, DocumentSnapshot } from '../types/collab.types';
-import { CheckCircle2, Clock, GitCompare, HardDriveDownload, History } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import Box from '@mui/material/Box';
-import Stack from '@mui/material/Stack';
-import Typography from '@mui/material/Typography';
 import Button from '@mui/material/Button';
-import Paper from '@mui/material/Paper';
 import Chip from '@mui/material/Chip';
+import Collapse from '@mui/material/Collapse';
+import Paper from '@mui/material/Paper';
+import Stack from '@mui/material/Stack';
+import TextField from '@mui/material/TextField';
+import ToggleButton from '@mui/material/ToggleButton';
+import ToggleButtonGroup from '@mui/material/ToggleButtonGroup';
+import Typography from '@mui/material/Typography';
+import {
+  CheckCircle2,
+  Clock,
+  GitCompare,
+  HardDriveDownload,
+  History,
+  Tag,
+} from 'lucide-react';
+import { DeltaOperation, DocumentSnapshot } from '../types/collab.types';
 
 export interface HistorySidebarProps {
   documentId: string;
   operations?: DeltaOperation[];
   snapshots: DocumentSnapshot[];
-  onManualFlush: () => void;
+  onManualFlush: (label?: string) => Promise<void> | void;
   isFlushing: boolean;
   onCompareSnapshot?: (snapshot: DocumentSnapshot) => void;
 }
 
-function formatReason(reason: string): string {
-  if (reason === 'versao_inicial') return 'Versão inicial';
-  if (reason.startsWith('checkpoint_')) return 'Salvamento automático';
-  if (reason === 'manual' || reason.includes('manual')) return 'Salvamento manual';
-  return reason;
+export interface SnapshotDisplayMeta {
+  customLabel: string | null;
+  isLabeled: boolean;
+  reasonText: string;
+}
+
+export function extractSnapshotMeta(snapshot: DocumentSnapshot): SnapshotDisplayMeta {
+  const manifestLabel = snapshot.manifest?.label?.trim() || null;
+  const reasonLabel = snapshot.reason.startsWith('label:')
+    ? snapshot.reason.slice(6).trim() || null
+    : null;
+  const customLabel = manifestLabel || reasonLabel;
+  const isLabeled = Boolean(
+    customLabel || snapshot.reason === 'manual' || snapshot.manifest?.kind === 'manual'
+  );
+
+  let reasonText = snapshot.reason;
+  if (customLabel) {
+    reasonText = 'Versão nomeada';
+  } else if (snapshot.reason === 'versao_inicial') {
+    reasonText = 'Versão inicial';
+  } else if (snapshot.reason === 'manual') {
+    reasonText = 'Versão manual';
+  } else if (
+    snapshot.reason === 'session_checkpoint' ||
+    snapshot.reason.startsWith('session_')
+  ) {
+    reasonText = 'Sessão consolidada';
+  } else if (snapshot.reason.startsWith('rollback_snapshot_')) {
+    reasonText = 'Restauração de versão';
+  } else if (snapshot.reason.startsWith('checkpoint_')) {
+    reasonText = 'Salvamento automático';
+  }
+
+  return { customLabel, isLabeled, reasonText };
 }
 
 function formatSnapshotDate(dateStr: string): string {
@@ -48,6 +90,29 @@ export function HistorySidebar({
   isFlushing,
   onCompareSnapshot,
 }: HistorySidebarProps) {
+  const [filterMode, setFilterMode] = useState<'all' | 'labeled'>('all');
+  const [showLabelForm, setShowLabelForm] = useState(false);
+  const [labelInput, setLabelInput] = useState('');
+
+  const labeledCount = useMemo(
+    () => snapshots.filter((s) => extractSnapshotMeta(s).isLabeled).length,
+    [snapshots]
+  );
+
+  const visibleSnapshots = useMemo(() => {
+    if (filterMode === 'labeled') {
+      return snapshots.filter((s) => extractSnapshotMeta(s).isLabeled);
+    }
+    return snapshots;
+  }, [filterMode, snapshots]);
+
+  const handleConfirmSaveVersion = async () => {
+    const trimmed = labelInput.trim();
+    await onManualFlush(trimmed || undefined);
+    setLabelInput('');
+    setShowLabelForm(false);
+  };
+
   return (
     <Box
       component="aside"
@@ -65,8 +130,9 @@ export function HistorySidebar({
       {/* Header da Sidebar */}
       <Box
         sx={{
-          height: 48,
+          minHeight: 48,
           px: 2,
+          py: 1,
           borderBottom: 1,
           borderColor: 'divider',
           display: 'flex',
@@ -77,7 +143,7 @@ export function HistorySidebar({
       >
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
           <History size={18} style={{ color: 'var(--mui-palette-primary-main)' }} />
-          <Typography variant="subtitle2" sx={{ fontWeight: 700, fontSize: '0.88rem' }}>
+          <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
             Histórico de Versões
           </Typography>
           <Chip
@@ -85,7 +151,6 @@ export function HistorySidebar({
             label={snapshots.length}
             sx={{
               height: 20,
-              fontSize: '0.72rem',
               fontWeight: 600,
               backgroundColor: 'action.hover',
             }}
@@ -94,21 +159,115 @@ export function HistorySidebar({
 
         <Button
           size="small"
-          variant="outlined"
-          onClick={onManualFlush}
+          variant={showLabelForm ? 'contained' : 'outlined'}
+          onClick={() => setShowLabelForm((prev) => !prev)}
           disabled={isFlushing}
           startIcon={<HardDriveDownload size={13} />}
           sx={{
-            fontSize: '0.75rem',
             height: 28,
-            px: 1.2,
+            px: 1.25,
             textTransform: 'none',
-            color: 'primary.main',
-            borderColor: 'divider',
           }}
         >
           {isFlushing ? 'Salvando...' : 'Salvar Versão'}
         </Button>
+      </Box>
+
+      {/* Formulário retrátil para Rótulo de Versão (Overleaf Labels) */}
+      <Collapse in={showLabelForm} unmountOnExit>
+        <Box
+          sx={{
+            px: 2,
+            py: 1.5,
+            borderBottom: 1,
+            borderColor: 'divider',
+            backgroundColor: 'action.hover',
+          }}
+        >
+          <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block', mb: 1 }}>
+            Rótulo opcional para identificar este marco editorial:
+          </Typography>
+          <TextField
+            fullWidth
+            size="small"
+            value={labelInput}
+            placeholder="Ex: Revisão da Introdução, Pré-submissão IEEE..."
+            onChange={(e) => setLabelInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !isFlushing) {
+                e.preventDefault();
+                void handleConfirmSaveVersion();
+              } else if (e.key === 'Escape') {
+                setShowLabelForm(false);
+              }
+            }}
+            slotProps={{
+              htmlInput: {
+                maxLength: 80,
+                'aria-label': 'Rótulo da versão',
+              },
+            }}
+            sx={{ mb: 1, backgroundColor: 'background.paper' }}
+          />
+          <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end' }}>
+            <Button
+              size="small"
+              variant="text"
+              onClick={() => {
+                setShowLabelForm(false);
+                setLabelInput('');
+              }}
+              disabled={isFlushing}
+              sx={{ textTransform: 'none' }}
+            >
+              Cancelar
+            </Button>
+            <Button
+              size="small"
+              variant="contained"
+              onClick={() => {
+                void handleConfirmSaveVersion();
+              }}
+              disabled={isFlushing}
+              startIcon={<Tag size={12} />}
+              sx={{ textTransform: 'none' }}
+            >
+              {isFlushing ? 'Gravando...' : 'Confirmar Versão'}
+            </Button>
+          </Stack>
+        </Box>
+      </Collapse>
+
+      {/* Filtro Todas vs. Versões Nomeadas */}
+      <Box
+        sx={{
+          px: 2,
+          py: 1,
+          borderBottom: 1,
+          borderColor: 'divider',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 1,
+        }}
+      >
+        <ToggleButtonGroup
+          size="small"
+          exclusive
+          fullWidth
+          value={filterMode}
+          onChange={(_, next: 'all' | 'labeled' | null) => {
+            if (next) setFilterMode(next);
+          }}
+          aria-label="Filtro de histórico de versões"
+        >
+          <ToggleButton value="all" sx={{ py: 0.5, textTransform: 'none' }}>
+            Todas ({snapshots.length})
+          </ToggleButton>
+          <ToggleButton value="labeled" sx={{ py: 0.5, textTransform: 'none' }}>
+            Nomeadas ({labeledCount})
+          </ToggleButton>
+        </ToggleButtonGroup>
       </Box>
 
       {/* Lista de Versões / Snapshots no Banco */}
@@ -122,7 +281,7 @@ export function HistorySidebar({
           gap: 1,
         }}
       >
-        {snapshots.length === 0 ? (
+        {visibleSnapshots.length === 0 ? (
           <Box
             sx={{
               display: 'flex',
@@ -136,27 +295,31 @@ export function HistorySidebar({
             }}
           >
             <Clock size={32} style={{ opacity: 0.4, marginBottom: 8 }} />
-            <Typography sx={{ fontSize: '0.82rem', fontWeight: 600, mb: 0.5 }}>
-              Nenhuma versão registrada
+            <Typography variant="body2" sx={{ fontWeight: 600, mb: 0.5 }}>
+              {filterMode === 'labeled'
+                ? 'Nenhuma versão nomeada ainda'
+                : 'Nenhuma versão registrada'}
             </Typography>
-            <Typography sx={{ fontSize: '0.74rem' }}>
-              As versões são criadas automaticamente ao pausar a digitação ou clicando em "Salvar
-              Versão".
+            <Typography variant="caption">
+              {filterMode === 'labeled'
+                ? 'Clique em "Salvar Versão" para rotular marcos importantes do artigo.'
+                : 'O texto é salvo automaticamente a cada 3s; versões são consolidadas por sessão ou via "Salvar Versão".'}
             </Typography>
           </Box>
         ) : (
-          snapshots.map((s, index) => {
-            const isLatest = index === 0;
+          visibleSnapshots.map((s) => {
+            const isLatest = snapshots[0]?.id === s.id;
+            const meta = extractSnapshotMeta(s);
+
             return (
               <Paper
                 key={s.id}
                 variant="outlined"
                 sx={{
-                  p: 1.2,
+                  p: 1.5,
                   backgroundColor: isLatest ? 'action.hover' : 'background.default',
                   borderColor: isLatest ? 'primary.main' : 'divider',
                   borderRadius: 1.5,
-                  transition: 'border-color 0.2s',
                   '&:hover': {
                     borderColor: 'primary.light',
                   },
@@ -167,17 +330,12 @@ export function HistorySidebar({
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
-                    mb: 0.6,
+                    mb: 0.5,
+                    gap: 1,
                   }}
                 >
-                  <Stack direction="row" spacing={0.8} sx={{ alignItems: 'center' }}>
-                    <Typography
-                      sx={{
-                        fontSize: '0.82rem',
-                        fontWeight: 700,
-                        color: 'primary.main',
-                      }}
-                    >
+                  <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                    <Typography variant="body2" sx={{ fontWeight: 700, color: 'primary.main' }}>
                       Versão {s.version}
                     </Typography>
                     {isLatest && (
@@ -187,44 +345,49 @@ export function HistorySidebar({
                         size="small"
                         color="primary"
                         variant="outlined"
-                        sx={{
-                          height: 18,
-                          fontSize: '0.65rem',
-                          fontWeight: 600,
-                        }}
+                        sx={{ height: 20, fontWeight: 600 }}
                       />
                     )}
                   </Stack>
-                  <Typography sx={{ fontSize: '0.7rem', color: 'text.secondary' }}>
+                  <Typography variant="caption" sx={{ color: 'text.secondary' }}>
                     {formatSnapshotDate(s.createdAt)}
                   </Typography>
                 </Box>
 
-                <Stack direction="row" spacing={0.6} sx={{ alignItems: 'center', mt: 0.3 }}>
-                  <Typography sx={{ fontSize: '0.72rem', color: 'text.secondary' }}>
+                {meta.customLabel && (
+                  <Box sx={{ mt: 0.5, mb: 0.5 }}>
+                    <Chip
+                      icon={<Tag size={11} />}
+                      label={meta.customLabel}
+                      size="small"
+                      color="secondary"
+                      variant="outlined"
+                      sx={{ height: 22, fontWeight: 600, maxWidth: '100%' }}
+                    />
+                  </Box>
+                )}
+
+                <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', mt: 0.5 }}>
+                  <Typography variant="caption" sx={{ color: 'text.secondary' }}>
                     Autor:
                   </Typography>
-                  <Typography
-                    component="span"
-                    sx={{
-                      fontSize: '0.72rem',
-                      fontWeight: 600,
-                      color: 'text.primary',
-                    }}
-                  >
+                  <Typography component="span" variant="caption" sx={{ fontWeight: 600, color: 'text.primary' }}>
                     {s.savedBy || 'Sistema'}
                   </Typography>
-                  <Typography sx={{ fontSize: '0.72rem', color: 'text.disabled' }}>•</Typography>
-                  <Typography sx={{ fontSize: '0.72rem', color: 'text.secondary' }}>
-                    {formatReason(s.reason)}
+                  <Typography variant="caption" sx={{ color: 'text.disabled' }}>
+                    •
+                  </Typography>
+                  <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+                    {meta.reasonText}
                   </Typography>
                 </Stack>
+
                 <Box
                   sx={{
                     mt: 1,
                     display: 'flex',
                     justifyContent: 'flex-end',
-                    gap: 0.8,
+                    gap: 1,
                   }}
                 >
                   <Button
@@ -232,12 +395,7 @@ export function HistorySidebar({
                     variant="outlined"
                     startIcon={<GitCompare size={12} />}
                     onClick={() => onCompareSnapshot?.(s)}
-                    sx={{
-                      fontSize: '0.7rem',
-                      height: 24,
-                      px: 0.9,
-                      textTransform: 'none',
-                    }}
+                    sx={{ height: 26, px: 1, textTransform: 'none' }}
                   >
                     Comparar com Atual
                   </Button>

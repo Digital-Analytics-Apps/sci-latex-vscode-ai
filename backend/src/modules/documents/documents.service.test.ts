@@ -85,29 +85,6 @@ class InMemoryDocumentsRepository implements IDocumentsRepository {
         doc.ownerGeneration = data.ownerGeneration;
       }
     }
-    const manifestFiles = this.files
-      .filter((f) => f.documentId === data.documentId)
-      .map((f) => ({
-        path: f.path,
-        type: (f.content !== null && f.content !== undefined ? 'text' : 'binary') as
-          'text' | 'binary',
-        sha256: f.contentHash || 'mock_hash',
-        storageKey: f.storageKey || undefined,
-        content: f.content !== null && f.content !== undefined ? f.content : undefined,
-      }));
-
-    const snapshotWithManifest: DocumentSnapshot = {
-      ...data.snapshot,
-      manifest: {
-        schemaVersion: 1,
-        projectId: data.documentId,
-        projectVersion: data.version,
-        mainEntryPath: data.mainEntryPath,
-        files: manifestFiles,
-      },
-    };
-
-    this.snapshots.push(snapshotWithManifest);
     if (data.secondaryFiles) {
       for (const sf of data.secondaryFiles) {
         const hash = createHash('sha256').update(sf.content, 'utf-8').digest('hex');
@@ -132,6 +109,32 @@ class InMemoryDocumentsRepository implements IDocumentsRepository {
           });
         }
       }
+    }
+
+    if (data.snapshot) {
+      const manifestFiles = this.files
+        .filter((f) => f.documentId === data.documentId)
+        .map((f) => ({
+          path: f.path,
+          type: (f.content !== null && f.content !== undefined ? 'text' : 'binary') as
+            'text' | 'binary',
+          sha256: f.contentHash || 'mock_hash',
+          storageKey: f.storageKey || undefined,
+          content: f.content !== null && f.content !== undefined ? f.content : undefined,
+        }));
+
+      const snapshotWithManifest: DocumentSnapshot = {
+        ...data.snapshot,
+        manifest: data.snapshot.manifest ?? {
+          schemaVersion: 1,
+          projectId: data.documentId,
+          projectVersion: data.version,
+          mainEntryPath: data.mainEntryPath,
+          files: manifestFiles,
+        },
+      };
+
+      this.snapshots.push(snapshotWithManifest);
     }
   }
 
@@ -836,5 +839,106 @@ describe('DocumentsService - Motor Colaborativo com @codemirror/collab', () => {
     } catch (err) {
       assert.ok(err instanceof CollabVersionOutOfSyncError);
     }
+  });
+
+  test('Fase 8 (H1/H2): autosave silencioso persiste texto sem inflar DocumentSnapshot e permite versão nomeada com pendingOps === 0', async () => {
+    const persistenceAcks: Array<{ version: number; snapshotId?: string }> = [];
+    const savedSnapshots: DocumentSnapshot[] = [];
+    const unsubAck = service.onPersistenceConfirmed((ev) => persistenceAcks.push(ev));
+    const unsubSnap = service.onSnapshotSaved((ev) => savedSnapshots.push(ev.snapshot));
+
+    // 1. Envia 55 teclas seguidas: deve disparar autosave automático aos 50 ops SEM criar DocumentSnapshot
+    let len = initialDocContent.length;
+    for (let i = 0; i < 55; i++) {
+      const ch = ChangeSet.of([{ from: len, insert: 'x' }], len);
+      await service.pushUpdates(
+        'doc-test-1',
+        'main.tex',
+        i,
+        [{ clientID: 'author-1', changes: ch.toJSON() }],
+        'author-1',
+        'Alice'
+      );
+      len += 1;
+    }
+
+    assert.equal((await repo.getSnapshots('doc-test-1')).length, 0);
+    assert.equal(savedSnapshots.length, 0);
+    assert.equal(persistenceAcks.length, 1);
+    assert.equal(persistenceAcks[0].snapshotId, undefined);
+
+    // 2. Autosave silencioso das 5 operações restantes zera pendingOps, ainda sem criar DocumentSnapshot
+    const autosaveRes = await service.flushAutosave('doc-test-1');
+    assert.ok(autosaveRes);
+    assert.equal(service.getMemoryStats().totalPendingOps, 0);
+    assert.equal((await repo.getSnapshots('doc-test-1')).length, 0);
+    assert.equal(persistenceAcks.length, 2);
+
+    // 3. Mesmo com pendingOps === 0, o autor consegue criar uma Versão Nomeada (Overleaf Label)
+    const labeledSnap = await service.flushCheckpoint('doc-test-1', {
+      forceSnapshot: true,
+      label: 'Pré-submissão IEEE',
+      savedBy: 'Alice',
+    });
+    assert.ok(labeledSnap);
+    assert.equal(labeledSnap?.reason, 'label:Pré-submissão IEEE');
+    assert.equal(labeledSnap?.manifest?.label, 'Pré-submissão IEEE');
+    assert.equal(labeledSnap?.manifest?.kind, 'manual');
+    assert.equal((await repo.getSnapshots('doc-test-1')).length, 1);
+    assert.equal(savedSnapshots.length, 1);
+
+    // 4. Sem novas edições, encerramento automático de sessão não duplica snapshot desnecessário
+    const redundantSessionFlush = await service.flushCheckpoint('doc-test-1');
+    assert.equal(redundantSessionFlush, null);
+    assert.equal((await repo.getSnapshots('doc-test-1')).length, 1);
+
+    unsubAck();
+    unsubSnap();
+  });
+
+  test('Fase 8 (H1): timer de inatividade de sessão consolida múltiplos autosaves em 1 único DocumentSnapshot', async () => {
+    const fastTimerService = new DocumentsService(repo, undefined, {
+      checkpointTimers: {
+        autosaveDebounceMs: 15,
+        autosaveMaxWaitMs: 60,
+        sessionIdleMs: 55,
+        sessionMaxWaitMs: 200,
+      },
+    });
+
+    const ch1 = ChangeSet.of(
+      [{ from: initialDocContent.length, insert: ' Parte 1' }],
+      initialDocContent.length
+    );
+    await fastTimerService.pushUpdates(
+      'doc-test-1',
+      'main.tex',
+      0,
+      [{ clientID: 'c1', changes: ch1.toJSON() }],
+      'u1',
+      'Alice'
+    );
+
+    // Aguarda autosave de 15ms disparar (mas antes do sessionIdleMs de 55ms)
+    await new Promise((r) => setTimeout(r, 28));
+    assert.equal((await repo.getSnapshots('doc-test-1')).length, 0);
+
+    const nextLen = initialDocContent.length + ' Parte 1'.length;
+    const ch2 = ChangeSet.of([{ from: nextLen, insert: ' + Parte 2' }], nextLen);
+    await fastTimerService.pushUpdates(
+      'doc-test-1',
+      'main.tex',
+      1,
+      [{ clientID: 'c1', changes: ch2.toJSON() }],
+      'u1',
+      'Alice'
+    );
+
+    // Aguarda encerramento da janela de sessão (55ms)
+    await new Promise((r) => setTimeout(r, 85));
+    const snaps = await repo.getSnapshots('doc-test-1');
+    assert.equal(snaps.length, 1);
+    assert.equal(snaps[0].reason, 'session_checkpoint');
+    assert.equal(snaps[0].content, 'Hello World Parte 1 + Parte 2');
   });
 });

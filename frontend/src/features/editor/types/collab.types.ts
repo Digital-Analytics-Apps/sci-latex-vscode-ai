@@ -57,6 +57,8 @@ export interface SnapshotManifest {
   projectId: string;
   projectVersion: number;
   mainEntryPath: string;
+  label?: string | null;
+  kind?: 'initial' | 'auto_session' | 'manual' | 'release' | 'rollback';
   files: SnapshotFileEntry[];
 }
 
@@ -73,7 +75,7 @@ export interface DocumentSnapshot {
 
 export interface PersistenceAckPayload {
   type: 'PERSISTENCE_ACK';
-  snapshotId: string;
+  snapshotId?: string;
   version: number;
   timestamp: number;
 }

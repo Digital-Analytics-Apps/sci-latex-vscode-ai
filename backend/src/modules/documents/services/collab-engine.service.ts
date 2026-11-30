@@ -49,8 +49,12 @@ export interface ActiveDocState {
   filesCollab: Map<string, ActiveFileCollab>;
   dirtySecondaryFiles: Set<string>;
   pendingOps: number;
+  hasUnsnapshottedChanges?: boolean;
+  unsnapshottedOps?: number;
   debounceTimer?: NodeJS.Timeout;
   maxWaitTimer?: NodeJS.Timeout;
+  sessionIdleTimer?: NodeJS.Timeout;
+  sessionMaxWaitTimer?: NodeJS.Timeout;
   firstPendingOpTime?: number;
   lastAuthor: string;
   lastActiveAt: number;
@@ -105,6 +109,8 @@ export class CollabEngineService {
     if (active) {
       clearTimeout(active.debounceTimer);
       clearTimeout(active.maxWaitTimer);
+      clearTimeout(active.sessionIdleTimer);
+      clearTimeout(active.sessionMaxWaitTimer);
       this.activeDocs.delete(documentId);
     }
   }
@@ -453,6 +459,8 @@ export class CollabEngineService {
       }
 
       active.pendingOps += pushedCount;
+      active.hasUnsnapshottedChanges = true;
+      active.unsnapshottedOps = (active.unsnapshottedOps ?? 0) + pushedCount;
       active.lastAuthor = userName;
       active.lastActiveAt = Date.now();
       if (!active.firstPendingOpTime) {
@@ -463,7 +471,7 @@ export class CollabEngineService {
         (isMain ? active.baseVersion : fileCollab!.baseVersion) + targetUpdates.length;
       const shouldFlushImmediately = active.pendingOps >= 50;
 
-      if (!shouldFlushImmediately && scheduleCheckpoint) {
+      if (scheduleCheckpoint) {
         scheduleCheckpoint(documentId, active);
       }
 
@@ -493,9 +501,16 @@ export class CollabEngineService {
       await this.withDocumentLock(docId, async () => {
         if (hasActiveRoom?.(docId)) return;
         const state = this.activeDocs.get(docId);
-        if (state && state.pendingOps === 0 && now - state.lastActiveAt >= maxIdleMs) {
+        if (
+          state &&
+          state.pendingOps === 0 &&
+          !state.hasUnsnapshottedChanges &&
+          now - state.lastActiveAt >= maxIdleMs
+        ) {
           clearTimeout(state.debounceTimer);
           clearTimeout(state.maxWaitTimer);
+          clearTimeout(state.sessionIdleTimer);
+          clearTimeout(state.sessionMaxWaitTimer);
           this.activeDocs.delete(docId);
           this.commentsService.evictDocument(docId);
           evictedCount++;

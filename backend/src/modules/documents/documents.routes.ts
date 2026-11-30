@@ -11,6 +11,7 @@ import {
   DocumentSchema,
   DocumentSnapshotSchema,
   FileParamsSchema,
+  FlushDocumentBodySchema,
   GetDocumentParamsSchema,
   ProjectFileSchema,
   UpdateFileContentBodySchema,
@@ -146,9 +147,10 @@ export const documentsRoutes: FastifyPluginAsyncZod = async (fastify) => {
       onRequest: [verifyJwt],
       schema: {
         tags: ['Documents'],
-        summary: 'Forçar gravação de snapshot no banco de dados',
+        summary: 'Salvar versão manual/nomeada do documento no histórico',
         security: AuthSecurity,
         params: GetDocumentParamsSchema,
+        body: FlushDocumentBodySchema.optional(),
         response: {
           200: z.object({
             message: z.string(),
@@ -161,7 +163,7 @@ export const documentsRoutes: FastifyPluginAsyncZod = async (fastify) => {
       },
     },
     async (request, reply) =>
-      controller.flush(request.params.documentId, request.user, reply, request)
+      controller.flush(request.params.documentId, request.user, request.body, reply, request)
   );
 
   fastify.post(

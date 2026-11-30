@@ -16,6 +16,7 @@ export type FetchDocumentHistoryResponse = {
 
 export type FlushDocumentRequest = {
   documentId: string;
+  label?: string;
   signal?: AbortSignal;
 };
 
@@ -127,11 +128,12 @@ export const EditorService: EditorServiceType = {
   },
 
   async flushDocument(request: FlushDocumentRequest): Promise<FlushDocumentResponse> {
-    const { documentId, signal } = request;
+    const { documentId, label, signal } = request;
+    const trimmedLabel = label?.trim();
     try {
       const response = await httpClient.post<{ snapshot?: DocumentSnapshot }>(
         `/documents/${documentId}/flush`,
-        {},
+        trimmedLabel ? { label: trimmedLabel } : {},
         { signal }
       );
       return response.data.snapshot || null;

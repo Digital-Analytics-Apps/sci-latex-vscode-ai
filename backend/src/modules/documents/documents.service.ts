@@ -22,7 +22,13 @@ import {
   CollabVersionOutOfSyncError,
   PushUpdatesResult,
 } from './services/collab-engine.service';
-import { DocumentCheckpointService } from './services/document-checkpoint.service';
+import {
+  CheckpointTimersConfig,
+  DocumentCheckpointService,
+  FlushCheckpointOptions,
+  PersistenceConfirmedEvent,
+  SnapshotSavedEvent,
+} from './services/document-checkpoint.service';
 import { LatexCompilerService } from './services/latex-compiler.service';
 import {
   FileContentUpdatedEvent,
@@ -55,6 +61,7 @@ export class DocumentsService {
       commentsService?: ReviewCommentsService;
       collabEngine?: CollabEngineService;
       checkpointService?: DocumentCheckpointService;
+      checkpointTimers?: Partial<CheckpointTimersConfig>;
       filesService?: ProjectFilesService;
       compilerService?: LatexCompilerService;
     }
@@ -64,7 +71,12 @@ export class DocumentsService {
       deps?.collabEngine ?? new CollabEngineService(documentsRepository, this.commentsService);
     this.checkpointService =
       deps?.checkpointService ??
-      new DocumentCheckpointService(documentsRepository, this.collabEngine, this.commentsService);
+      new DocumentCheckpointService(
+        documentsRepository,
+        this.collabEngine,
+        this.commentsService,
+        deps?.checkpointTimers
+      );
     this.filesService =
       deps?.filesService ??
       new ProjectFilesService(
@@ -86,6 +98,14 @@ export class DocumentsService {
     return () => {
       this.fileContentListeners.delete(listener);
     };
+  }
+
+  onPersistenceConfirmed(listener: (event: PersistenceConfirmedEvent) => void): () => void {
+    return this.checkpointService.onPersistenceConfirmed(listener);
+  }
+
+  onSnapshotSaved(listener: (event: SnapshotSavedEvent) => void): () => void {
+    return this.checkpointService.onSnapshotSaved(listener);
   }
 
   async checkDocumentAccess(
@@ -294,14 +314,21 @@ export class DocumentsService {
     );
 
     if (result.shouldFlushImmediately) {
-      await this.checkpointService.flushCheckpoint(documentId);
+      await this.checkpointService.flushAutosave(documentId);
     }
 
     return result;
   }
 
-  async flushCheckpoint(documentId: string): Promise<DocumentSnapshot | null> {
-    return this.checkpointService.flushCheckpoint(documentId);
+  async flushAutosave(documentId: string): Promise<{ version: number } | null> {
+    return this.checkpointService.flushAutosave(documentId);
+  }
+
+  async flushCheckpoint(
+    documentId: string,
+    options?: FlushCheckpointOptions
+  ): Promise<DocumentSnapshot | null> {
+    return this.checkpointService.flushCheckpoint(documentId, options);
   }
 
   async listProjectFiles(documentId: string): Promise<ProjectFile[]> {
@@ -396,6 +423,7 @@ export class DocumentsService {
     maxIdleMs = 10 * 60 * 1000,
     hasActiveRoom?: (documentId: string) => boolean
   ): Promise<number> {
+    await this.checkpointService.flushIdleDocsBeforeEviction(maxIdleMs, hasActiveRoom);
     return this.collabEngine.evictInactiveDocs(maxIdleMs, hasActiveRoom);
   }
 

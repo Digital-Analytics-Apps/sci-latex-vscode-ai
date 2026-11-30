@@ -1,9 +1,9 @@
 # ADR 007: Arquitetura Unificada do Editor Colaborativo, Fencing Monotônico e Persistência Resiliente
 
-- **Status Geral:** APROVADO (Em Saneamento Pós-Auditoria — Fase 7 em [PLAN_EDITOR_COLLAB_REFACTOR.md](../../planning/PLAN_EDITOR_COLLAB_REFACTOR.md))
+- **Status Geral:** APROVADO & VALIDADO (Fases 1–8 em [PLAN_EDITOR_COLLAB_REFACTOR.md](../../planning/PLAN_EDITOR_COLLAB_REFACTOR.md))
 - **Data Original:** 24 de Outubro de 2026
 - **Consolidação Unificada & Validação:** 22 de Novembro de 2026
-- **Revisão Arquitetural `@codemirror/collab` & Auditoria do Código Real:** 28 de Novembro de 2026
+- **Revisão Arquitetural `@codemirror/collab`, Auditoria & Modelo de Histórico em 4 Camadas:** 28–29 de Novembro de 2026
 - **Autor(es):** Equipe de Engenharia e Arquitetura SCIA
 - **Domínio:** Edição Colaborativa em Tempo Real, Transformação Operacional (OT), Orquestração Kubernetes e Persistência ACID
 - **Documento Técnico Operacional (Especificação Viva):** [`docs/specs/collaborative-editor-spec.md`](../../specs/collaborative-editor-spec.md)
@@ -25,7 +25,7 @@ Fazia-se necessária uma arquitetura **híbrida e desacoplada**, combinando coor
 
 1. **Versão sincronizada pelo `@codemirror/collab` (Cliente):** `getSyncedVersion(state)` no `collabField` de cada `EditorState` por arquivo. Edições locais ainda não confirmadas residem em `sendableUpdates(state)` (`unconfirmed`).
 2. **Atualização aceita pela autoridade no backend (Memória RAM do Pod Dono):** `ActiveDocState` / `ActiveFileCollab` em `CollabEngineService`, com versão OT `baseVersion + updates.length` dentro de um `collabEpoch`. Garante ordenação e rebase em RAM, **não** durabilidade em disco.
-3. **Atualização efetivamente persistida no PostgreSQL (Durável):** `Project.currentVersion` (`active.persistedVersion`), `ProjectFile.content` e `DocumentSnapshot` gravados atomicamente pelo `DocumentCheckpointService` com validação de `ownerGeneration` e `expectedOldVersion`.
+3. **Atualização efetivamente persistida no PostgreSQL (Durável):** `Project.currentVersion` (`active.persistedVersion`) e `ProjectFile.content` gravados atomicamente pelo `DocumentCheckpointService` com validação de `ownerGeneration` e `expectedOldVersion` (Autosave Durável silencioso via `PERSISTENCE_ACK`), desacoplados da materialização de marcos históricos em `DocumentSnapshot` (`SNAPSHOT_SAVED`).
 
 $$\text{A digitação não depende do PostgreSQL para acontecer, mas a durabilidade depende estritamente dele.}$$
 
@@ -56,10 +56,10 @@ Fica estabelecida a arquitetura canônica e unificada do editor colaborativo, es
 | :--- | :---: | :--- |
 | **Pilar 1: PostgreSQL Fonte Única** | `APROVADO` | Custódia canônica de `ProjectFile` (`TEXT` UTF-8) e `DocumentSnapshot`. |
 | **Pilar 2: Zero Keystrokes Banco/Redis** | `APROVADO` | Digitação opera na RAM do Pod Dono ($< 2$ms). Redis apenas coordenação/lease/cache. |
-| **Pilar 3: Single-Writer & Relay Multi-Pod** | `EM CORREÇÃO (Fase 7)` | 1 Pod Dono por documento (lease Redis TTL 15s / heartbeat 2s, fail-closed, revogação se renovação falhar) + relay Pod-to-Pod para WS e REST quente. |
-| **Pilar 4: Fencing Token Atômico (Ciclo Completo)**| `EM CORREÇÃO (Fase 7)` | `ownerGeneration + 1 RETURNING` na aquisição e igualdade estrita incondicional no `saveCheckpoint`. |
-| **Pilar 5: Debounce Híbrido Multi-Critério** | `VALIDADO` | Checkpoint: 3s inativo, 15s teto contínuo, 50 ops ou encerramento/SIGTERM. |
-| **Pilar 6: Protocolo Puro `@codemirror/collab`, Multi-Aba & Recuperação Segura** | `EM CORREÇÃO (Fase 7)` | `PUSH_UPDATES`/`PULL_UPDATES` sem motor dual; abertura atômica de secundários; `resyncFileState` sem sobrescrever abas secundárias nem perder `unconfirmed`; separação `PULL_UPDATES_RESPONSE` vs `PERSISTENCE_ACK`. |
+| **Pilar 3: Single-Writer & Relay Multi-Pod** | `VALIDADO` | 1 Pod Dono por documento (lease Redis TTL 15s / heartbeat 2s, fail-closed, revogação se renovação falhar) + relay Pod-to-Pod para WS e REST quente. |
+| **Pilar 4: Fencing Token Atômico (Ciclo Completo)**| `VALIDADO` | `ownerGeneration + 1 RETURNING` na aquisição e igualdade estrita incondicional no `saveCheckpoint`. |
+| **Pilar 5: Autosave Híbrido Desacoplado do Histórico de Versões** | `VALIDADO` | Autosave silencioso em `ProjectFile` (`3s` / `15s` / `50` ops -> `PERSISTENCE_ACK`) separado de `DocumentSnapshot` por sessão (`5 min` / `30 min` / close) e versões nomeadas (*Labels*). |
+| **Pilar 6: Protocolo Puro `@codemirror/collab`, Multi-Aba & Recuperação Segura** | `VALIDADO` | `PUSH_UPDATES`/`PULL_UPDATES` sem motor dual; abertura atômica de secundários; `resyncFileState` sem sobrescrever abas secundárias nem perder `unconfirmed`; separação `PULL_UPDATES_RESPONSE` vs `PERSISTENCE_ACK` vs `SNAPSHOT_SAVED`. |
 | **Pilar 7: Gestão Polimórfica de Ativos, Ações da Árvore & Visualizadores de Mídia** | `APROVADO` | Ações contextuais de arquivo (menu 3 pontinhos, download individual via Blob, modal de exclusão acessível) e workspace polimórfico (CodeMirror para texto, visualizadores dedicados para PNG/JPG e PDF). |
 | **Pilar 8: Segurança Zero-Trust (Ticket WS Efêmero, RBAC, Anti-IDOR) & SOLID** | `VALIDADO` | Autenticação JWT estrita no WS via ticket efêmero de 60s, RBAC por mensagem, proteção anti-IDOR e decomposição SOLID do `DocumentsService`. |
 
@@ -90,7 +90,7 @@ Fica estabelecida a arquitetura canônica e unificada do editor colaborativo, es
 #### Pilar 4: Fencing Token com Ciclo Completo no PostgreSQL
 Para blindar o banco contra pods destronados (ex.: durante pausas longas de *Garbage Collection* ou partições de rede), a autoridade da geração reside estritamente no PostgreSQL via **duas operações SQL atômicas**:
 
-1. **Aquisição Atômica da Propriedade (Ao assumir o documento, sob `withDocumentLock`):**
+1. **Aquisição Atômica da Propriedade e Registro na Sala (Ao assumir o documento, sob `withDocumentLock`):**
    ```sql
    UPDATE "Project"
    SET "ownerGeneration" = "ownerGeneration" + 1,
@@ -98,7 +98,7 @@ Para blindar o banco contra pods destronados (ex.: durante pausas longas de *Gar
    WHERE "id" = :projectId
    RETURNING "ownerGeneration";
    ```
-   *Se nenhuma linha for afetada ou a aquisição falhar, o pod aborta a abertura da sala e fecha o socket.*
+   *A checagem de sala vazia (`!currentRoom || currentRoom.size === 0`), aquisição do lease Redis, incremento de `ownerGeneration`, hidratação inicial (`getDocument`) e inserção do primeiro `ClientMeta` em `documentRooms` executam dentro do mesmo `withDocumentLock(documentId)`, impedindo duplo incremento de `ownerGeneration` ou colisão de `collabEpoch`/cor quando coautores conectam no mesmo milissegundo. No `close`, `releaseDocumentLease` revalida `latestRoom.size === 0` sob `withDocumentLock` após o `flushCheckpoint`.*
 
 2. **Persistência do Checkpoint (Igualdade Estrita Incondicional na Gravação):**
    ```sql
@@ -111,12 +111,22 @@ Para blindar o banco contra pods destronados (ex.: durante pausas longas de *Gar
    ```
    *Sem fallback sem fencing em documentos versionados: se zero linhas forem afetadas, o checkpoint aborta com `[Fencing Token Conflict]`. O pod destronado descarrega o documento da memória sem corromper o banco.*
 
-#### Pilar 5: Persistência por Debounce Híbrido Multi-Critério (`VALIDADO`)
-A gravação física no PostgreSQL ocorre através de uma transação atômica (`prisma.$transaction`) disparada por qualquer um dos quatro gatilhos:
-1. **Inatividade:** 3 segundos sem digitação.
-2. **Teto Máximo Contínuo:** 15 segundos de digitação ininterrupta.
-3. **Volume Acumulado:** Lote de 50 operações atômicas pendentes.
-4. **Encerramento:** Desconexão do último autor ativo na sala WebSocket ou recebimento de sinal `SIGTERM`/`SIGINT` (*Graceful Shutdown*).
+#### Pilar 5: Autosave Híbrido Desacoplado do Histórico de Versões (Modelo em 4 Camadas — Inspirado no Overleaf)
+Para garantir RPO próximo de zero sem inflar o banco com JSONBs completos a cada pausa de 3 segundos e sem poluir a interface do autor com centenas de micro-versões, o SCIA separa estritamente **Durabilidade (Autosave)** de **Histórico Editorial (`DocumentSnapshot`)** em quatro camadas:
+
+1. **Camada 1 — Histórico Local de Curto Prazo (`@codemirror/commands` `history()` em RAM do Cliente):**
+   * Vive no `EditorState` de cada aba (`minDepth: 300`, `newGroupDelay: 500ms`), agrupando digitação contínua em eventos lógicos de `Undo/Redo` e remapeando posições sobre updates remotos (`receiveUpdates`) para que `Ctrl+Z` desfaça apenas edições do próprio autor.
+2. **Camada 2 — Sequência Operacional OT (`@codemirror/collab` `updates[]` em RAM do Pod Dono):**
+   * Janela circular de até `MAX_RETAINED_UPDATES = 500` operações por arquivo na época atual (`collabEpoch`) para rebase matemático e recuperação rápida de micro-quedas.
+3. **Camada 3 — Autosave Durável Silencioso no PostgreSQL (`ProjectFile` + `Project.currentVersion`):**
+   * Disparado por: **(a)** `3s` sem digitação, **(b)** `15s` de escrita contínua, **(c)** `50` operações pendentes ou **(d)** fechamento/revogação/`SIGTERM`.
+   * Persiste atomicamente `Project.currentVersion` (com fencing `ownerGeneration`) e `ProjectFile` (`content` + `contentHash` SHA-256), emitindo **`PERSISTENCE_ACK`** para marcar a barra de status como *"Sincronizado"*, **sem criar linha em `DocumentSnapshot` nos gatilhos curtos (3s / 15s / 50 ops)**.
+4. **Camada 4 — Snapshots Históricos Consolidados (`DocumentSnapshot` + `SNAPSHOT_SAVED`):**
+   * Materializados apenas em marcos reais de histórico:
+     - **Versão Inicial (`versao_inicial`):** criação do projeto ou importação de ZIP.
+     - **Sessão Automática Consolidada (`session_checkpoint`):** quando houver edições desde o último snapshot (`hasUnsnapshottedChanges === true`) e ocorrer **(i)** pausa real de sessão de **5 minutos** (`SESSION_SNAPSHOT_IDLE_MS`), **(ii)** teto de **30 minutos** de sessão contínua (`SESSION_SNAPSHOT_MAX_WAIT_MS`) ou **(iii)** encerramento da sala WebSocket, eviction por inatividade ou *Graceful Shutdown* (`SIGTERM`/`SIGINT`).
+     - **Versão Nomeada / Marco Manual (`label:<rótulo>` ou `manual`):** acionada pelo autor em *"Salvar Versão"* (`POST /documents/:id/flush`), funcionando inclusive quando `pendingOps === 0` (após o autosave já ter persistido os arquivos), com suporte a rótulo opcional estilo *Overleaf Labels*.
+     - **Marcos Institucionais (`release_candidate`):** submissões formais vinculadas às etapas acadêmicas.
 
 #### Pilar 6: Protocolo Puro `@codemirror/collab`, Multi-Aba & Recuperação Segura
 * **Contrato do `@codemirror/collab`:**
@@ -128,9 +138,10 @@ A gravação física no PostgreSQL ocorre através de uma transação atômica (
   * Na reconexão (`SYNC_INIT`): se `collabEpoch` for igual, o cliente solicita `PULL_UPDATES` a partir de `getSyncedVersion(state)` e drena `unconfirmed` via `CollabPushPlugin`. Se `collabEpoch` mudou ou `clientVersion < baseVersion` (`RESYNC_REQUIRED`), o cliente preserva/reaplica `unconfirmed` como transação sobre a nova base canônica do arquivo correspondente (nunca aplicando o conteúdo de `main.tex` sobre uma aba secundária ativa).
   * Abertura de arquivo secundário obtém `{ content, version, epoch }` atomicamente sob `withDocumentLock`.
   * **Recuperação pós-`F5` offline (`PROPOSTO` — fora da implementação atual):** caso venha a ser exigida sobrevivência a recarga da aba sem rede, deverá usar rascunho local em IndexedDB (`baseEpoch`, `baseContent`, `draftContent`) com conciliação explícita contra o `SYNC_INIT`, nunca reenvio cego de `APPLY_DELTA` ou `ChangeSet`s órfãos de outra época.
-* **Duplo ACK (RAM vs. PostgreSQL):**
+* ** Confirmação em Três Sinais Distintos (RAM vs. Autosave PG vs. Snapshot Histórico):**
   * `PULL_UPDATES_RESPONSE` confirma sincronização OT em RAM (**Estado 1/2** -> `status: 'pending_debounce'`).
-  * `SNAPSHOT_SAVED` e `PERSISTENCE_ACK` confirmam durabilidade no PostgreSQL (**Estado 3** -> `saveStatus: 'synced'`).
+  * `PERSISTENCE_ACK` confirma durabilidade do Autosave no PostgreSQL (**Estado 3** -> `saveStatus: 'synced'`, sem poluir a lista de versões).
+  * `SNAPSHOT_SAVED` confirma materialização de um marco histórico em `DocumentSnapshot` (sessão consolidada ou versão nomeada pelo autor), adicionando o item deduplicado por `id` na `HistorySidebar`.
 * **Offline no navegador (`NetworkStatusBoundary`):** quando `!isOnline`, o WebSocket fecha de forma limpa e o editor entra em modo `readOnly`, retomando a conexão com backoff exponencial + jitter ao voltar online.
 
 #### Pilar 7: Gestão Polimórfica de Ativos, Ações da Árvore de Arquivos e Visualizadores de Mídia (`APROVADO`)
@@ -167,13 +178,15 @@ $$\text{Governança Institucional, Tarefas e NIT: } \mathbf{PC / EC}$$
 As implementações complementares seguem a ordem prioritária de mitigação de risco:
 
 ```
-P0: Fencing Token Atômico (Ciclo Completo)      ──► Blindagem contra Split-Brain (TOCTOU) [EM CORREÇÃO FASE 7]
+P0: Fencing Token Atômico (Ciclo Completo)      ──► Blindagem contra Split-Brain (TOCTOU) [VALIDADO]
                          ▼
-P1: Protocolo Puro @codemirror/collab & Multi-Aba ──► Canal Único, Gap Recovery & Estado Atômico [EM CORREÇÃO FASE 7]
+P1: Protocolo Puro @codemirror/collab & Multi-Aba ──► Canal Único, Gap Recovery & Estado Atômico [VALIDADO]
                          ▼
 P1: Snapshot Multi-Arquivo (Manifesto)          ──► Rollback Fiel com Binários Imutáveis no MinIO [VALIDADO]
                          ▼
-P1: Duplo ACK (RAM vs. PostgreSQL) & Relay Pod  ──► Visibilidade 3-Estados + Multi-Pod sem Loop 4009 [EM CORREÇÃO FASE 7]
+P1: Duplo ACK (RAM vs. PostgreSQL) & Relay Pod  ──► Visibilidade 3-Estados + Multi-Pod sem Loop 4009 [VALIDADO]
+                         ▼
+P1: Autosave Silencioso vs. Snapshots/Labels    ──► 4 Camadas estilo Overleaf sem Flood JSONB [VALIDADO]
                          ▼
 P2: Recuperação de Rascunho Pós-F5 (IndexedDB)  ──► Conciliação Segura de Rascunho Offline pós-reload [PROPOSTO]
                          ▼
@@ -206,16 +219,17 @@ Nenhuma evolução é promovida ao status `VALIDADO` sem aprovação nos testes 
 
 | Cenário de Teste | Comportamento Esperado | Status |
 | :--- | :--- | :---: |
-| **1. Pod Dono sofre crash durante digitação** | Clientes reconectam no novo Pod eleito, detectam novo `collabEpoch`, preservam/reaplicam `unconfirmed` sobre o estado persistido sem corromper aba secundária ativa. | `FASE 7` |
-| **2. Pod antigo retorna após expiração do lease** | Heartbeat detecta `renewDocumentLease === false`, revoga posse em RAM antes de aceitar novos `PUSH_UPDATES`; PostgreSQL rejeita gravação tardia via `ownerGeneration = :myGen`. | `FASE 7` |
-| **3. Coautores em IPs distintos em cluster `replicas: 2`** | Pod não-dono faz relay WS/REST para o Pod Dono (`lease.internalUrl`) sem loop `4009` e sem divergir estado em RAM. | `FASE 7` |
+| **1. Pod Dono sofre crash durante digitação** | Clientes reconectam no novo Pod eleito, detectam novo `collabEpoch`, preservam/reaplicam `unconfirmed` sobre o estado persistido sem corromper aba secundária ativa. | `VALIDADO` |
+| **2. Pod antigo retorna após expiração do lease** | Heartbeat detecta `renewDocumentLease === false`, revoga posse em RAM antes de aceitar novos `PUSH_UPDATES`; PostgreSQL rejeita gravação tardia via `ownerGeneration = :myGen`. | `VALIDADO` |
+| **3. Coautores em IPs distintos em cluster `replicas: 2`** | Pod não-dono faz relay WS/REST para o Pod Dono (`lease.internalUrl`) sem loop `4009` e sem divergir estado em RAM. | `VALIDADO` |
 | **4. Reconexão na mesma época com edições locais pendentes** | Cliente envia `PULL_UPDATES` a partir de `getSyncedVersion(state)` e drena `sendableUpdates(state)` via `CollabPushPlugin` sem perda ou duplicação. | `VALIDADO` |
 | **5. Rajada de 50 updates recebida do WebSocket** | Listener imperativo entrega lotes diretamente ao `EditorState` sem descarte por batching do React; gaps disparam `PULL_UPDATES`. | `VALIDADO` |
-| **6. Restauração de Snapshot Histórico** | Todos os arquivos textuais e figuras retornam exatamente ao estado daquela versão (árvore integral com manifesto) e aba ativa recarrega o conteúdo do arquivo correspondente. | `FASE 7` |
+| **6. Restauração de Snapshot Histórico** | Todos os arquivos textuais e figuras retornam exatamente ao estado daquela versão (árvore integral com manifesto) e aba ativa recarrega o conteúdo do arquivo correspondente. | `VALIDADO` |
 | **7. Imagem é substituída no MinIO** | Snapshots antigos continuam recuperando a imagem histórica via chave imutável baseada em hash. | `VALIDADO` |
 | **8. Compilação com manifesto idêntico** | Backend ignora despacho ao container TeX Live e retorna URL do PDF em cache instantaneamente. | `PROPOSTO` |
 | **9. Snapshot referenciado por Release formal** | Rotina de pruning detecta chave estrangeira/vínculo de negócio e ignora a exclusão do registro. | `PROPOSTO` |
 | **10. Reconexão WebSocket após ACK perdido** | Protocolo `PULL_UPDATES_RESPONSE` devolve faixa contígua desde `clientVersion` (mesmo após deduplicação), drenando `unconfirmed` sem duplicar caracteres. | `VALIDADO` |
+| **11. Pausas curtas de digitação (3s) vs. Histórico de Versões** | Autosave de 3s/15s/50 ops persiste `ProjectFile` + `PERSISTENCE_ACK` sem gerar `DocumentSnapshot`; snapshots só nascem em marcos de sessão (`5m`/`30m`/close) ou *"Salvar Versão"* manual (com ou sem rótulo, inclusive após autosave). | `VALIDADO` |
 
 ---
 
@@ -252,3 +266,11 @@ Após auditoria técnica completa da implementação (`/editor` Frontend e Backe
     2. **Backend Proxy:** deduplicação *in-flight* (*single-flight* por SHA-256), contagem de assinantes com propagação de `AbortController` (`reply.raw.on('close')`) para abortar o `fetch` à JVM somente quando não restam assinantes, cache compartilhado no Redis (`lt:v2:<sha256>`) para múltiplos coautores/pods, e rejeição explícita para textos acima de `LANGUAGETOOL_MAX_TEXT_CHARS`.
     3. **Erro Explícito:** qualquer falha propaga HTTP `400`/`413`/`502`/`503` real até `CodeMirrorEditor`, que exibe alerta visível em `EditorStatusBar` sem retornar falsos resultados vazios.
 * **Propagação Integral de Preferências (`EditorSettings`):** `uiLanguage` (`pt-BR` | `en`) reconfigura dinamicamente a UI da IDE (`getTranslations`) e as frases do CodeMirror via `phrasesCompart`; `invertPdfDark` + `themeMode` controlam o filtro escuro do `PdfPreview`; e `engine` (`pdflatex`/`xelatex`/`lualatex`), `draftMode` (`\PassOptionsToPackage{draft}{graphicx}` + skip de assets binários), `stopOnError` (`-halt-on-error`) e `autoCompile` (debounce `1500ms`) operam de ponta a ponta (Frontend → `CompileDocumentBodySchema` → Backend → `compiler`).
+
+### 6.5 Revisão Arquitetural de 29/11/2026 — Desacoplamento entre Autosave Durável e Histórico de Versões (Padrão Overleaf)
+* **Problema Identificado em Uso Real:** Acoplar o flush de durabilidade (`3s` de pausa, `15s` contínuo ou `50` teclas) à criação de `DocumentSnapshot` gerava uma nova "Versão N" na `HistorySidebar` a cada pequena pausa de escrita, inflava a tabela `DocumentSnapshot` (JSONB multi-arquivo completo repetido dezenas de vezes por minuto) e impedia o autor de criar uma versão manual quando `pendingOps === 0` (pois o autosave de 3s já havia esvaziado a fila).
+* **Decisão Arquitetural:**
+  1. **Autosave Silencioso (`flushAutosave` / `saveCheckpoint` sem `snapshot`):** Os gatilhos curtos (`3s` / `15s` / `50` ops) continuam gravando `ProjectFile` + `Project.currentVersion` sob Fencing Token (`ownerGeneration`) e emitem apenas `PERSISTENCE_ACK`, mantendo durabilidade máxima sem poluir `DocumentSnapshot`.
+  2. **Snapshots Automáticos por Sessão (`session_checkpoint`):** Controlados por `hasUnsnapshottedChanges` em `ActiveDocState`, materializando `DocumentSnapshot` apenas após **5 minutos** de inatividade real (`SESSION_SNAPSHOT_IDLE_MS`), a cada **30 minutos** de escrita contínua (`SESSION_SNAPSHOT_MAX_WAIT_MS`) ou no fechamento da sala WS / eviction / `SIGTERM`.
+  3. **Versões Nomeadas (*Labels* — `POST /documents/:id/flush` com `{ label? }`) e Preservação de Marcos em `getSnapshots`:** O autor pode registrar um marco histórico a qualquer instante (mesmo com `pendingOps === 0`), com rótulo descritivo opcional (`label:<rótulo>` / `manifest.label`), filtro dedicado na `HistorySidebar` (*Todas* vs. *Nomeadas*) e deduplicação por `snapshot.id` no cliente. A consulta `getSnapshots` combina as últimas 100 sessões com 100% dos marcos perenes (`versao_inicial`, `manual`, `label:*`, `rollback_snapshot_*`), impedindo que sessões automáticas ocultem versões rotuladas ou a versão inicial.
+  4. **Conexão WebSocket Single-Flight no Cliente (`useCollabWebSocket`):** Guarda `connectingInFlight` + cancelamento via `AbortController` na emissão de `ws-ticket` (durante unmount/`<StrictMode>`) e disparo de reconexão de rede restrito à transição real `offline -> online` (`!wasOnline && isOnline`), garantindo exatamente 1 ticket e 1 socket ativo por aba.

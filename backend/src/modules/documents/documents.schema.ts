@@ -137,6 +137,8 @@ export const SnapshotManifestSchema = z.object({
   projectId: z.string(),
   projectVersion: z.number().int(),
   mainEntryPath: z.string(),
+  label: z.string().max(120).nullable().optional(),
+  kind: z.enum(['initial', 'auto_session', 'manual', 'release', 'rollback']).optional(),
   files: z.array(SnapshotFileEntrySchema),
 });
 
@@ -163,6 +165,12 @@ export const GetDocumentParamsSchema = z.object({
 export const UpdateDocumentTitleBodySchema = z.object({
   title: z.string().min(1),
 });
+
+export const FlushDocumentBodySchema = z.object({
+  label: z.string().trim().max(80).optional(),
+});
+
+export type FlushDocumentBody = z.infer<typeof FlushDocumentBodySchema>;
 
 export const CreateDocumentBodySchema = z.object({
   title: z.string().min(1),

@@ -1,7 +1,7 @@
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { POD_ID, redisService, RedisService } from '../../infra/redis/redis.service';
 import { UserPayload } from '../../middlewares/auth.middleware';
-import { CompileDocumentOptions } from './documents.schema';
+import { CompileDocumentOptions, FlushDocumentBody } from './documents.schema';
 import { defaultDocumentsService, DocumentsService } from './documents.service';
 
 export class DocumentsController {
@@ -182,14 +182,20 @@ export class DocumentsController {
   async flush(
     documentId: string,
     user: UserPayload | undefined,
+    body: FlushDocumentBody | undefined,
     reply: FastifyReply,
     request?: FastifyRequest
   ) {
     if (!(await this.ensureAccess(user, documentId, reply, true))) return;
     if (await this.relayToOwnerIfRemote(documentId, request, reply)) return;
-    const snapshot = await this.service.flushCheckpoint(documentId);
+    const savedBy = user?.name || user?.email || 'Autor';
+    const snapshot = await this.service.flushCheckpoint(documentId, {
+      forceSnapshot: true,
+      label: body?.label,
+      savedBy,
+    });
     return reply.status(200).send({
-      message: snapshot ? 'Snapshot persistido com sucesso' : 'Nenhuma alteração pendente',
+      message: snapshot ? 'Snapshot persistido com sucesso' : 'Documento não encontrado',
       snapshot,
     });
   }
