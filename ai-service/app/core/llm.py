@@ -39,6 +39,7 @@ def _create_ollama_client():
         model=settings.OLLAMA_MODEL,
         temperature=0.3,
         num_ctx=settings.OLLAMA_NUM_CTX,
+        reasoning=settings.OLLAMA_REASONING,
     )
 
 

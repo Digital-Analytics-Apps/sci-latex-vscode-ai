@@ -1,10 +1,13 @@
-import { FastifyInstance } from 'fastify';
+import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
+import { z } from 'zod';
 import { verifyJwt } from '../../../middlewares/auth.middleware';
 import { requireAdmin } from '../../../middlewares/rbac.middleware';
 import { AiopsController } from './aiops.controller';
 import {
   AiopsActionExecutionRequestSchema,
   AiopsActionExecutionResponseSchema,
+  AiopsAlertWebhookRequestSchema,
+  AiopsAlertWebhookResponseSchema,
   AiopsChatHistoryQuerySchema,
   AiopsChatHistoryResponseSchema,
   AiopsChatSendRequestSchema,
@@ -12,132 +15,241 @@ import {
   AiopsIncidentListQuerySchema,
   AiopsIncidentListResponseSchema,
   AiopsRcaReportResponseSchema,
+  AiopsSentinelLedgerQuerySchema,
+  AiopsSentinelLedgerResponseSchema,
+  AiopsSentinelStatusResponseSchema,
+  AiopsSentinelTickResponseSchema,
+  AiopsSimulateAlertRequestSchema,
 } from './aiops.schemas';
 
-export async function aiopsRoutes(app: FastifyInstance) {
+export const aiopsRoutes: FastifyPluginAsyncZod = async (app) => {
   const controller = new AiopsController();
 
-  // Guarda estrita: Apenas usuários autenticados com Role.ADMIN podem acessar qualquer rota de AIOps
-  app.addHook('onRequest', verifyJwt);
-  app.addHook('onRequest', requireAdmin);
-
-  // 1. Listar Incidentes Registrados pelo Coletor
-  app.get(
-    '/incidents',
-    {
-      schema: {
-        tags: ['AIOps Copilot'],
-        summary: 'Listar incidentes de observabilidade',
-        description: 'Retorna a lista paginada de incidentes com filtro por severidade e status.',
-        security: [{ bearerAuth: [] }],
-        querystring: AiopsIncidentListQuerySchema,
-        response: {
-          200: AiopsIncidentListResponseSchema,
-        },
-      },
-    },
-    (req, reply) => controller.listIncidents(req as any, reply)
-  );
-
-  // 2. Detalhes do Incidente e Laudos de RCA
-  app.get(
-    '/incidents/:id',
-    {
-      schema: {
-        tags: ['AIOps Copilot'],
-        summary: 'Obter detalhes e RCA de um incidente',
-        description: 'Retorna o incidente e todos os relatórios de Causa-Raiz gerados.',
-        security: [{ bearerAuth: [] }],
-        response: {
-          200: AiopsIncidentDetailResponseSchema,
-        },
-      },
-    },
-    (req, reply) => controller.getIncident(req as any, reply)
-  );
-
-  // 3. Disparar Diagnóstico de Causa-Raiz (RCA) sob demanda
+  // Rota M2M Interna (Alertmanager / GlitchTip -> Event Inbox Always-On — ADR-020):
+  // Autenticada por X-Internal-Service-Key na rede interna do cluster
   app.post(
-    '/incidents/:id/diagnose',
+    '/alerts/webhook',
     {
       schema: {
         tags: ['AIOps Copilot'],
-        summary: 'Disparar diagnóstico de Causa-Raiz com MCP',
+        summary: 'Receber webhook de alerta externo para a Event Inbox Always-On',
         description:
-          'Executa consultas ativas no K8s, Prometheus, Loki e GlitchTip e gera o laudo de RCA categorizado.',
-        security: [{ bearerAuth: [] }],
+          'Ingere alertas do Prometheus Alertmanager ou GlitchTip aplicando deduplicação idempotente e cooldown de 15 minutos.',
+        headers: z.object({
+          'x-internal-service-key': z.string().optional(),
+        }),
+        body: AiopsAlertWebhookRequestSchema,
         response: {
-          200: AiopsRcaReportResponseSchema,
+          200: AiopsAlertWebhookResponseSchema,
+          202: AiopsAlertWebhookResponseSchema,
+          401: AiopsAlertWebhookResponseSchema,
         },
       },
     },
-    (req, reply) => controller.runDiagnosis(req as any, reply)
+    controller.ingestAlertWebhook.bind(controller)
   );
 
-  // 4. Histórico de Mensagens Conversacionais
-  app.get(
-    '/chat/messages',
-    {
-      schema: {
-        tags: ['AIOps Copilot'],
-        summary: 'Obter histórico de mensagens do chat',
-        description: 'Retorna as mensagens persistidas da conversa com o agente de AIOps.',
-        security: [{ bearerAuth: [] }],
-        querystring: AiopsChatHistoryQuerySchema,
-        response: {
-          200: AiopsChatHistoryResponseSchema,
+  // Sub-escopo protegido estritamente para administradores autenticados (Role.ADMIN)
+  await app.register(async (adminApp) => {
+    const typedAdminApp = adminApp.withTypeProvider();
+    adminApp.addHook('onRequest', verifyJwt);
+    adminApp.addHook('onRequest', requireAdmin);
+
+    typedAdminApp.get(
+      '/incidents',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Listar incidentes de observabilidade',
+          description:
+            'Retorna a lista paginada de incidentes com filtro por severidade, status, fonte e busca textual.',
+          security: [{ bearerAuth: [] }],
+          querystring: AiopsIncidentListQuerySchema,
+          response: {
+            200: AiopsIncidentListResponseSchema,
+          },
         },
       },
-    },
-    (req, reply) => controller.getChatHistory(req as any, reply)
-  );
+      controller.listIncidents.bind(controller)
+    );
 
-  // 5. Interação Conversacional com o Agente AIOps
-  app.post(
-    '/chat',
-    {
-      schema: {
-        tags: ['AIOps Copilot'],
-        summary: 'Conversar com o Agente de AIOps',
-        description: 'Permite ao administrador tirar dúvidas operacionais e obter laudos técnicos.',
-        security: [{ bearerAuth: [] }],
-        body: AiopsChatSendRequestSchema,
-      },
-    },
-    (req, reply) => controller.chat(req as any, reply)
-  );
-
-  // 5. Streaming SSE para Chat Interativo
-  app.post(
-    '/chat/stream',
-    {
-      schema: {
-        tags: ['AIOps Copilot'],
-        summary: 'Streaming SSE da conversa com o Agente de AIOps',
-        description: 'Canal Server-Sent Events com streaming de pensamento e resposta.',
-        security: [{ bearerAuth: [] }],
-        body: AiopsChatSendRequestSchema,
-      },
-    },
-    (req, reply) => controller.streamChat(req as any, reply)
-  );
-
-  // 6. Execução de Remediação com Human-in-the-Loop
-  app.post(
-    '/actions/execute',
-    {
-      schema: {
-        tags: ['AIOps Copilot'],
-        summary: 'Aprovar e executar ação de remediação',
-        description:
-          'Executa a ação confirmada pelo administrador humano com auditoria imutável na Allowlist.',
-        security: [{ bearerAuth: [] }],
-        body: AiopsActionExecutionRequestSchema,
-        response: {
-          200: AiopsActionExecutionResponseSchema,
+    typedAdminApp.get(
+      '/incidents/:id',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Obter dossiê completo, RCA e linha do tempo ACID de um incidente',
+          description:
+            'Retorna o incidente, laudos de Causa-Raiz, eventos da Inbox, Timers e ações auditadas.',
+          security: [{ bearerAuth: [] }],
+          params: z.object({
+            id: z.string().uuid(),
+          }),
+          response: {
+            200: AiopsIncidentDetailResponseSchema,
+          },
         },
       },
-    },
-    (req, reply) => controller.executeAction(req as any, reply)
-  );
-}
+      controller.getIncident.bind(controller)
+    );
+
+    typedAdminApp.post(
+      '/incidents/:id/diagnose',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Disparar diagnóstico de Causa-Raiz com MCP',
+          description:
+            'Executa consultas ativas no K8s, Prometheus, Loki e GlitchTip e gera o laudo de RCA categorizado.',
+          security: [{ bearerAuth: [] }],
+          params: z.object({
+            id: z.string().uuid(),
+          }),
+          response: {
+            200: AiopsRcaReportResponseSchema,
+          },
+        },
+      },
+      controller.runDiagnosis.bind(controller)
+    );
+
+    typedAdminApp.get(
+      '/chat/messages',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Obter histórico de mensagens do chat',
+          description: 'Retorna as mensagens persistidas da conversa com o agente de AIOps.',
+          security: [{ bearerAuth: [] }],
+          querystring: AiopsChatHistoryQuerySchema,
+          response: {
+            200: AiopsChatHistoryResponseSchema,
+          },
+        },
+      },
+      controller.getChatHistory.bind(controller)
+    );
+
+    typedAdminApp.post(
+      '/chat',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Conversar com o Comandante do Time SRE',
+          description:
+            'Permite ao administrador tirar dúvidas operacionais e obter laudos técnicos.',
+          security: [{ bearerAuth: [] }],
+          body: AiopsChatSendRequestSchema,
+        },
+      },
+      controller.chat.bind(controller)
+    );
+
+    typedAdminApp.post(
+      '/chat/stream',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Streaming SSE da conversa com o Agente de AIOps',
+          description: 'Canal Server-Sent Events com streaming de pensamento e resposta.',
+          security: [{ bearerAuth: [] }],
+          body: AiopsChatSendRequestSchema,
+        },
+      },
+      controller.streamChat.bind(controller)
+    );
+
+    typedAdminApp.post(
+      '/actions/execute',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Aprovar e executar ação de remediação (agenda validação pós-mitigação de 10m)',
+          description:
+            'Executa a ação confirmada pelo administrador humano e agenda Timer Durável para validar a cura.',
+          security: [{ bearerAuth: [] }],
+          body: AiopsActionExecutionRequestSchema,
+          response: {
+            200: AiopsActionExecutionResponseSchema,
+          },
+        },
+      },
+      controller.executeAction.bind(controller)
+    );
+
+    typedAdminApp.get(
+      '/sentinel/status',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Obter métricas das 4 gavetas do motor Always-On (Inbox, Timers e Outbox)',
+          security: [{ bearerAuth: [] }],
+          response: {
+            200: AiopsSentinelStatusResponseSchema,
+          },
+        },
+      },
+      controller.getSentinelStatus.bind(controller)
+    );
+
+    typedAdminApp.get(
+      '/sentinel/ledger',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Consultar o log bruto das gavetas ACID (Inbox, Timers, Outbox e Escudos)',
+          security: [{ bearerAuth: [] }],
+          querystring: AiopsSentinelLedgerQuerySchema,
+          response: {
+            200: AiopsSentinelLedgerResponseSchema,
+          },
+        },
+      },
+      controller.getSentinelLedger.bind(controller)
+    );
+
+    typedAdminApp.post(
+      '/sentinel/simulate',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Injetar alerta simulado na Event Inbox Always-On pelo painel Admin',
+          security: [{ bearerAuth: [] }],
+          body: AiopsSimulateAlertRequestSchema,
+          response: {
+            200: AiopsAlertWebhookResponseSchema,
+            202: AiopsAlertWebhookResponseSchema,
+          },
+        },
+      },
+      controller.simulateAlert.bind(controller)
+    );
+
+    typedAdminApp.post(
+      '/sentinel/tick',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Disparar um ciclo imediato do Sentinela Always-On',
+          security: [{ bearerAuth: [] }],
+          response: {
+            200: AiopsSentinelTickResponseSchema,
+          },
+        },
+      },
+      controller.triggerSentinelTick.bind(controller)
+    );
+
+    typedAdminApp.post(
+      '/sentinel/tick/stream',
+      {
+        schema: {
+          tags: ['AIOps Copilot'],
+          summary: 'Streaming SSE em tempo real das etapas do ciclo Always-On e do Time SRE',
+          security: [{ bearerAuth: [] }],
+        },
+      },
+      controller.streamSentinelTick.bind(controller)
+    );
+  });
+};

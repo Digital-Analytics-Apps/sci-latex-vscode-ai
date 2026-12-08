@@ -15,6 +15,7 @@ import {
 import React, { useState } from 'react';
 import { AIOpsChatDrawer } from './components/AIOpsChatDrawer';
 import { ADMIN_CENTER_KEYS } from './hooks/useAdminCenterQueries';
+import { AIOpsSentinelTab } from './tabs/AIOpsSentinelTab';
 import { ActivityTab } from './tabs/ActivityTab';
 import { CollaborationTab } from './tabs/CollaborationTab';
 import { InfrastructureTab } from './tabs/InfrastructureTab';
@@ -44,6 +45,12 @@ export const AdminCenterPage: React.FC = () => {
   const handleOpenAiopsForService = (serviceName: string) => {
     setAiopsServiceContext(serviceName);
     setAiopsIncidentId(null);
+    setAiopsOpen(true);
+  };
+
+  const handleOpenAiopsForIncident = (incidentId: string, serviceName: string) => {
+    setAiopsIncidentId(incidentId);
+    setAiopsServiceContext(serviceName);
     setAiopsOpen(true);
   };
 
@@ -132,6 +139,7 @@ export const AdminCenterPage: React.FC = () => {
               }}
             />
             <Tab icon={<FileCode size={17} />} iconPosition="start" label="7. Templates LaTeX" />
+            <Tab icon={<Bot size={17} />} iconPosition="start" label="8. AIOps & Incidentes" />
           </Tabs>
         </Box>
 
@@ -197,7 +205,11 @@ export const AdminCenterPage: React.FC = () => {
         {currentTab === 0 && <OverviewTab autoRefresh={autoRefresh} />}
         {currentTab === 1 && <WorkflowTab autoRefresh={autoRefresh} />}
         {currentTab === 2 && (
-          <InfrastructureTab autoRefresh={autoRefresh} onInvestigate={handleOpenAiopsForService} />
+          <InfrastructureTab
+            autoRefresh={autoRefresh}
+            onInvestigate={handleOpenAiopsForService}
+            onNavigateToAiopsTab={() => setCurrentTab(7)}
+          />
         )}
         {currentTab === 3 && <CollaborationTab autoRefresh={autoRefresh} />}
         {currentTab === 4 && <ActivityTab autoRefresh={autoRefresh} />}
@@ -205,6 +217,17 @@ export const AdminCenterPage: React.FC = () => {
           <ServiceTopologyTab autoRefresh={autoRefresh} onInvestigate={handleOpenAiopsForService} />
         )}
         {currentTab === 6 && <TemplatesTab />}
+        {currentTab === 7 && (
+          <AIOpsSentinelTab
+            autoRefresh={autoRefresh}
+            onOpenCopilot={() => {
+              setAiopsIncidentId(null);
+              setAiopsServiceContext(null);
+              setAiopsOpen(true);
+            }}
+            onOpenIncidentChat={handleOpenAiopsForIncident}
+          />
+        )}
       </Box>
 
       {/* AIOps Copilot Interactive Drawer */}

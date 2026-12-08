@@ -16,6 +16,7 @@ import {
 } from '@mui/material';
 import {
   Bot,
+  ExternalLink,
   History,
   MessageSquare,
   PlusCircle,
@@ -47,6 +48,8 @@ interface ChatMessageItem {
   role: 'user' | 'assistant' | 'system';
   content: string;
   suggestedActions?: AiopsRcaSuggestedAction[];
+  specialistsConsulted?: string[];
+  opikTraceUrl?: string | null;
 }
 
 interface ChatInputBarProps {
@@ -250,13 +253,21 @@ export const AIOpsChatDrawer = ({
     if (targetIdx >= 0 && chatHistory) {
       const slice = chatHistory.slice(targetIdx);
       setMessages(
-        slice.map((m) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-          suggestedActions: (m.toolCalls as { actions?: AiopsRcaSuggestedAction[] } | null)
-            ?.actions,
-        }))
+        slice.map((m) => {
+          const meta = m.toolCalls as {
+            actions?: AiopsRcaSuggestedAction[];
+            specialistsConsulted?: string[];
+            opikTraceUrl?: string | null;
+          } | null;
+          return {
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            suggestedActions: meta?.actions,
+            specialistsConsulted: meta?.specialistsConsulted,
+            opikTraceUrl: meta?.opikTraceUrl,
+          };
+        })
       );
     } else {
       setMessages([
@@ -300,6 +311,8 @@ export const AIOpsChatDrawer = ({
         role: 'assistant',
         content: response.message,
         suggestedActions: response.suggestedActions,
+        specialistsConsulted: response.specialistsConsulted,
+        opikTraceUrl: response.opikTraceUrl,
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
@@ -526,6 +539,53 @@ export const AIOpsChatDrawer = ({
                     }}
                   >
                     <ChatMarkdownRenderer content={msg.content} isUser={msg.role === 'user'} />
+
+                    {msg.role === 'assistant' &&
+                      ((msg.specialistsConsulted && msg.specialistsConsulted.length > 0) ||
+                        Boolean(msg.opikTraceUrl)) && (
+                        <Stack
+                          direction="row"
+                          spacing={0.75}
+                          sx={{
+                            mt: 1.5,
+                            pt: 1.25,
+                            borderTop: 1,
+                            borderColor: 'divider',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 0.75,
+                          }}
+                        >
+                          <Stack direction="row" spacing={0.5} sx={{ flexWrap: 'wrap', gap: 0.5 }}>
+                            {(msg.specialistsConsulted ?? []).map((spec) => (
+                              <Chip
+                                key={spec}
+                                size="small"
+                                variant="outlined"
+                                color="secondary"
+                                label={spec.replace('consult_', '').replace('_specialist', '')}
+                                sx={{ height: 20, fontSize: '0.68rem' }}
+                              />
+                            ))}
+                          </Stack>
+                          {msg.opikTraceUrl && (
+                            <Button
+                              size="small"
+                              variant="text"
+                              color="secondary"
+                              component="a"
+                              href={msg.opikTraceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              endIcon={<ExternalLink size={12} />}
+                              sx={{ textTransform: 'none', fontSize: '0.72rem', fontWeight: 700 }}
+                            >
+                              Ver Trace no Opik
+                            </Button>
+                          )}
+                        </Stack>
+                      )}
 
                     {/* Propostas de Ações Human-in-the-Loop */}
                     {msg.role === 'assistant' &&

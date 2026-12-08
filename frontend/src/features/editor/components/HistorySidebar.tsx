@@ -9,14 +9,7 @@ import TextField from '@mui/material/TextField';
 import ToggleButton from '@mui/material/ToggleButton';
 import ToggleButtonGroup from '@mui/material/ToggleButtonGroup';
 import Typography from '@mui/material/Typography';
-import {
-  CheckCircle2,
-  Clock,
-  GitCompare,
-  HardDriveDownload,
-  History,
-  Tag,
-} from 'lucide-react';
+import { CheckCircle2, Clock, GitCompare, HardDriveDownload, History, Tag } from 'lucide-react';
 import { DeltaOperation, DocumentSnapshot } from '../types/collab.types';
 
 export interface HistorySidebarProps {
@@ -51,10 +44,7 @@ export function extractSnapshotMeta(snapshot: DocumentSnapshot): SnapshotDisplay
     reasonText = 'Versão inicial';
   } else if (snapshot.reason === 'manual') {
     reasonText = 'Versão manual';
-  } else if (
-    snapshot.reason === 'session_checkpoint' ||
-    snapshot.reason.startsWith('session_')
-  ) {
+  } else if (snapshot.reason === 'session_checkpoint' || snapshot.reason.startsWith('session_')) {
     reasonText = 'Sessão consolidada';
   } else if (snapshot.reason.startsWith('rollback_snapshot_')) {
     reasonText = 'Restauração de versão';
@@ -334,7 +324,11 @@ export function HistorySidebar({
                     gap: 1,
                   }}
                 >
-                  <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Stack
+                    direction="row"
+                    spacing={0.75}
+                    sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+                  >
                     <Typography variant="body2" sx={{ fontWeight: 700, color: 'primary.main' }}>
                       Versão {s.version}
                     </Typography>
@@ -371,7 +365,11 @@ export function HistorySidebar({
                   <Typography variant="caption" sx={{ color: 'text.secondary' }}>
                     Autor:
                   </Typography>
-                  <Typography component="span" variant="caption" sx={{ fontWeight: 600, color: 'text.primary' }}>
+                  <Typography
+                    component="span"
+                    variant="caption"
+                    sx={{ fontWeight: 600, color: 'text.primary' }}
+                  >
                     {s.savedBy || 'Sistema'}
                   </Typography>
                   <Typography variant="caption" sx={{ color: 'text.disabled' }}>

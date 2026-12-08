@@ -11,14 +11,20 @@ import {
   Typography,
 } from '@mui/material';
 import { Bot, Cpu, Database, ExternalLink, HardDrive, Server, Sparkles, Zap } from 'lucide-react';
+import { AIOpsAlwaysOnCard } from '../components/AIOpsAlwaysOnCard';
 import { useAdminInfrastructure } from '../hooks/useAdminCenterQueries';
 
 export interface InfrastructureTabProps {
   autoRefresh: boolean;
   onInvestigate?: (serviceName: string) => void;
+  onNavigateToAiopsTab?: () => void;
 }
 
-export const InfrastructureTab = ({ autoRefresh, onInvestigate }: InfrastructureTabProps) => {
+export const InfrastructureTab = ({
+  autoRefresh,
+  onInvestigate,
+  onNavigateToAiopsTab,
+}: InfrastructureTabProps) => {
   const { data, isLoading, isError } = useAdminInfrastructure(autoRefresh);
 
   if (isLoading) {
@@ -55,6 +61,14 @@ export const InfrastructureTab = ({ autoRefresh, onInvestigate }: Infrastructure
 
   return (
     <Stack spacing={3}>
+      {/* Atalho Compacto do Motor Always-On & Time Hierárquico de Especialistas SRE (ADR-020) */}
+      <AIOpsAlwaysOnCard
+        autoRefresh={autoRefresh}
+        compact
+        onOpenCopilot={() => onInvestigate?.('aiops-sentinel')}
+        onNavigateToAiopsTab={onNavigateToAiopsTab}
+      />
+
       {/* Matriz de Microsserviços e Componentes */}
       <Grid container spacing={2.5}>
         {/* Backend Fastify */}

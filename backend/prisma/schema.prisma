@@ -422,20 +422,25 @@ enum AuditActionStatus {
 }
 
 model AiopsIncident {
-  id             String           @id @default(uuid())
-  serviceName    String
-  namespace      String           @default("production")
-  severity       IncidentSeverity @default(HIGH)
-  status         IncidentStatus   @default(OPEN)
-  triggerSource  String           // 'LOKI_ERROR', 'PROMETHEUS_ALERT', 'ADMIN_MANUAL'
-  triggerMessage String           @db.Text
-  traceId        String?
-  detectedAt     DateTime         @default(now())
-  resolvedAt     DateTime?
+  id               String           @id @default(uuid())
+  serviceName      String
+  namespace        String           @default("production")
+  severity         IncidentSeverity @default(HIGH)
+  status           IncidentStatus   @default(OPEN)
+  triggerSource    String           // 'LOKI_ERROR', 'PROMETHEUS_ALERT', 'ADMIN_MANUAL'
+  triggerMessage   String           @db.Text
+  traceId          String?
+  version          Int              @default(1) // Escudo 3: OCC contra sobrescrita concorrente (ADR-020)
+  stageGeneration  Int              @default(1) // Escudo 4: Epoch Guard contra timers zumbis (ADR-020)
+  followupsInStage Int              @default(0) // Escudo 2: Guardrail de auto-agendamento (ADR-020)
+  detectedAt       DateTime         @default(now())
+  resolvedAt       DateTime?
 
-  rcaReports     AiopsRcaReport[]
-  chatMessages   AiopsChatMessage[]
-  auditLogs      AiopsActionAuditLedger[]
+  rcaReports       AiopsRcaReport[]
+  chatMessages     AiopsChatMessage[]
+  auditLogs        AiopsActionAuditLedger[]
+  timers           AiopsTimer[]
+  outboxMessages   AiopsOutbox[]
 
   @@index([status])
   @@index([severity])
@@ -495,4 +500,81 @@ model AiopsActionAuditLedger {
   @@index([executedByUserId])
   @@index([executedAt])
 }
+
+// -------------------------------------------------------------
+// AIOPS ALWAYS-ON DURABLE RUNTIME (ADR-020)
+// -------------------------------------------------------------
+
+enum AiopsInboxStatus {
+  PENDING
+  PROCESSING
+  PROCESSED
+  SKIPPED_STALE
+  DEAD_LETTER
+}
+
+enum AiopsTimerStatus {
+  SCHEDULED
+  FIRED
+  CANCELLED
+}
+
+enum AiopsOutboxStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+model AiopsEventInbox {
+  id                 String           @id @default(uuid())
+  idempotencyKey     String           @unique
+  entityKey          String           // Ex: "service:compiler-worker" ou "incident:<uuid>"
+  incidentId         String?
+  eventType          String           // 'ALERT_TRIGGERED' | 'POST_MITIGATION_CHECK'
+  payload            Json
+  expectedGeneration Int?
+  status             AiopsInboxStatus @default(PENDING)
+  lockedBy           String?
+  lockedUntil        DateTime?
+  attempts           Int              @default(0)
+  availableAt        DateTime         @default(now())
+  createdAt          DateTime         @default(now())
+  processedAt        DateTime?
+
+  @@index([status, availableAt])
+  @@index([entityKey, status])
+}
+
+model AiopsTimer {
+  id                 String           @id @default(uuid())
+  incidentId         String
+  expectedGeneration Int
+  reason             String
+  payload            Json             @default("{}")
+  fireAt             DateTime
+  status             AiopsTimerStatus @default(SCHEDULED)
+  createdAt          DateTime         @default(now())
+
+  incident           AiopsIncident    @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@index([status, fireAt])
+  @@index([incidentId, status])
+}
+
+model AiopsOutbox {
+  id             String            @id @default(uuid())
+  idempotencyKey String            @unique
+  incidentId     String
+  channel        String            @default("admin_sse")
+  payload        Json
+  status         AiopsOutboxStatus @default(PENDING)
+  attempts       Int               @default(0)
+  createdAt      DateTime          @default(now())
+  sentAt         DateTime?
+
+  incident       AiopsIncident     @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+}
+
 

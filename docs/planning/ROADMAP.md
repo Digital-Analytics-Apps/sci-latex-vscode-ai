@@ -210,4 +210,20 @@
 
 ---
 
+## 🟢 Fase 14: AIOps Sentinela "Always-On" & Time Hierárquico de Especialistas SRE (ADR-020)
+
+- [x] **14.1 Auditoria Arquitetural & Decisão Formal (ADR-020)**
+  - Auditoria das 5 lacunas de agentes registrada em [`docs/architecture/analysis/ANALISE_ARQUITETURA_AGENTES_ALWAYS_ON_SCIA.md`](../architecture/analysis/ANALISE_ARQUITETURA_AGENTES_ALWAYS_ON_SCIA.md) e decisão formalizada em [`ADR-020`](../architecture/adrs/adr-020-aiops-always-on-sentinel-and-hierarchical-agent-team.md).
+- [x] **14.2 Time Hierárquico de 6 Especialistas em Quarentena de Contexto (`ai-service`)**
+  - Criação de `team_tools.py` expondo os 6 especialistas (`k8s`, `postgres`, `prometheus`, `loki`, `glitchtip`, `opik`) como ferramentas isoladas ao Comandante `sre_supervisor.py` e rota M2M `POST /internal/v1/aiops/triage`.
+- [x] **14.3 As 4 Gavetas ACID e os 4 Escudos no Prisma & Backend (`AiopsSentinelService`)**
+  - Modelagem Prisma (`AiopsEventInbox`, `AiopsTimer`, `AiopsOutbox` e colunas `version`, `stageGeneration`, `followupsInStage` em `AiopsIncident`).
+  - Implementação do gatilho duplo (Webhook M2M `/alerts/webhook` + Porteiro Passivo sem LLM), padrão *Claim-Think-Commit* compatível com PgBouncer (`:6543`) e ciclo automático pós-mitigação de 10 minutos (`MITIGATED -> RESOLVED`).
+- [x] **14.4 Card Visual no Admin Center & Integração com Ollama Local**
+  - Criação do componente `AIOpsAlwaysOnCard.tsx` na aba de Infraestrutura (`/admin`) e configuração padrão do provedor local Ollama (`qwen3.5:4b`) em host e Docker (`host.docker.internal:11434`).
+- [x] **14.5 Suíte Automatizada de Testes (Vitest & Pytest)**
+  - Cobertura integral dos 4 escudos (Deduplicação/Cooldown, Guardrail de Loop, Concorrência Otimista OCC e Invalidação de Timers Zumbis), card React e quarentena de contexto dos especialistas.
+
+---
+
 *Consulte [`docs/planning/STATUS.md`](STATUS.md) para verificar o estado operacional em tempo real.*

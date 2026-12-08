@@ -3,32 +3,34 @@ import { aiopsApi } from '../api/aiopsApi';
 import {
   AiopsActionExecutionRequest,
   AiopsChatSendRequest,
+  AiopsLiveStepEvent,
+  AiopsSimulatePreset,
   IncidentSeverity,
   IncidentStatus,
 } from '../types/aiops.types';
 
+export interface AiopsIncidentQueryFilters {
+  status?: IncidentStatus;
+  severity?: IncidentSeverity;
+  serviceName?: string;
+  triggerSource?: string;
+  search?: string;
+  limit?: number;
+  page?: number;
+}
+
 export const AIOPS_KEYS = {
   all: ['aiops'] as const,
-  incidents: (filters?: {
-    status?: IncidentStatus;
-    severity?: IncidentSeverity;
-    serviceName?: string;
-  }) => [...AIOPS_KEYS.all, 'incidents', filters] as const,
+  incidents: (filters?: AiopsIncidentQueryFilters) =>
+    [...AIOPS_KEYS.all, 'incidents', filters] as const,
   incidentDetail: (id: string) => [...AIOPS_KEYS.all, 'incident', id] as const,
   chatHistory: (incidentId?: string | null) =>
     [...AIOPS_KEYS.all, 'chat-history', incidentId] as const,
+  sentinelStatus: () => [...AIOPS_KEYS.all, 'sentinel-status'] as const,
+  sentinelLedger: (limit?: number) => [...AIOPS_KEYS.all, 'sentinel-ledger', limit] as const,
 };
 
-export function useAiopsIncidents(
-  filters?: {
-    status?: IncidentStatus;
-    severity?: IncidentSeverity;
-    serviceName?: string;
-    limit?: number;
-    page?: number;
-  },
-  autoRefresh = true
-) {
+export function useAiopsIncidents(filters?: AiopsIncidentQueryFilters, autoRefresh = true) {
   return useQuery({
     queryKey: AIOPS_KEYS.incidents(filters),
     queryFn: () => aiopsApi.listIncidents(filters),
@@ -37,12 +39,12 @@ export function useAiopsIncidents(
   });
 }
 
-export function useAiopsIncidentDetails(id?: string) {
+export function useAiopsIncidentDetails(id?: string | null) {
   return useQuery({
     queryKey: AIOPS_KEYS.incidentDetail(id ?? ''),
-    queryFn: () => aiopsApi.getIncidentById(id!),
+    queryFn: () => aiopsApi.getIncidentById(id ?? ''),
     enabled: Boolean(id),
-    staleTime: 15000,
+    staleTime: 10000,
   });
 }
 
@@ -98,6 +100,51 @@ export function useAiopsExecuteActionMutation() {
           queryKey: AIOPS_KEYS.incidentDetail(variables.incidentId),
         });
       }
+      queryClient.invalidateQueries({ queryKey: AIOPS_KEYS.all });
+    },
+  });
+}
+
+export function useAiopsSentinelStatus(autoRefresh = true) {
+  return useQuery({
+    queryKey: AIOPS_KEYS.sentinelStatus(),
+    queryFn: () => aiopsApi.getSentinelStatus(),
+    refetchInterval: autoRefresh ? 10000 : false,
+    staleTime: 5000,
+  });
+}
+
+export function useAiopsSentinelLedger(limit = 40, autoRefresh = true) {
+  return useQuery({
+    queryKey: AIOPS_KEYS.sentinelLedger(limit),
+    queryFn: () => aiopsApi.getSentinelLedger(limit),
+    refetchInterval: autoRefresh ? 10000 : false,
+    staleTime: 5000,
+  });
+}
+
+export function useAiopsSimulateAlertMutation() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (preset: AiopsSimulatePreset) => aiopsApi.simulateSentinelAlert(preset),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: AIOPS_KEYS.all });
+    },
+  });
+}
+
+export function useAiopsSentinelTickMutation() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (onStep?: (step: AiopsLiveStepEvent) => void) => {
+      if (onStep && typeof aiopsApi.streamSentinelTick === 'function') {
+        return aiopsApi.streamSentinelTick(onStep);
+      }
+      return aiopsApi.triggerSentinelTick();
+    },
+    onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: AIOPS_KEYS.all });
     },
   });

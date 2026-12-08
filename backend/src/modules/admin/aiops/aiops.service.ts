@@ -41,13 +41,22 @@ export class AiopsService {
   ) {}
 
   async listIncidents(query: AiopsIncidentListQuery): Promise<AiopsIncidentListResponse> {
-    const { status, severity, serviceName, limit, page } = query;
+    const { status, severity, serviceName, triggerSource, search, limit, page } = query;
     const skip = (page - 1) * limit;
 
-    const where = {
+    const where: Prisma.AiopsIncidentWhereInput = {
       ...(status ? { status } : {}),
       ...(severity ? { severity } : {}),
       ...(serviceName ? { serviceName } : {}),
+      ...(triggerSource ? { triggerSource } : {}),
+      ...(search && search.trim()
+        ? {
+            OR: [
+              { serviceName: { contains: search.trim(), mode: 'insensitive' } },
+              { triggerMessage: { contains: search.trim(), mode: 'insensitive' } },
+            ],
+          }
+        : {}),
     };
 
     const [items, total] = await Promise.all([
@@ -56,23 +65,44 @@ export class AiopsService {
         orderBy: { detectedAt: 'desc' },
         skip,
         take: limit,
+        include: {
+          rcaReports: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
+        },
       }),
       this.db.aiopsIncident.count({ where }),
     ]);
 
     return {
-      incidents: items.map((inc) => ({
-        id: inc.id,
-        serviceName: inc.serviceName,
-        namespace: inc.namespace,
-        severity: inc.severity,
-        status: inc.status,
-        triggerSource: inc.triggerSource,
-        triggerMessage: inc.triggerMessage,
-        traceId: inc.traceId,
-        detectedAt: inc.detectedAt.toISOString(),
-        resolvedAt: inc.resolvedAt?.toISOString() ?? null,
-      })),
+      incidents: items.map((inc) => {
+        const latestRca = Array.isArray(inc.rcaReports) ? inc.rcaReports[0] : undefined;
+        const evidence = (latestRca?.evidencePayload ?? {}) as Record<string, unknown>;
+        const specialists = Array.isArray(evidence.specialistsConsulted)
+          ? evidence.specialistsConsulted.map((s) => String(s))
+          : [];
+        return {
+          id: inc.id,
+          serviceName: inc.serviceName,
+          namespace: inc.namespace,
+          severity: inc.severity,
+          status: inc.status,
+          triggerSource: inc.triggerSource,
+          triggerMessage: inc.triggerMessage,
+          traceId: inc.traceId,
+          detectedAt: inc.detectedAt.toISOString(),
+          resolvedAt: inc.resolvedAt?.toISOString() ?? null,
+          version: inc.version,
+          stageGeneration: inc.stageGeneration,
+          followupsInStage: inc.followupsInStage,
+          latestClassification:
+            (latestRca?.classification as RcaClassification | undefined) ?? null,
+          specialistsConsulted: specialists,
+          opikTraceId: typeof evidence.opikTraceId === 'string' ? evidence.opikTraceId : null,
+          opikTraceUrl: typeof evidence.opikTraceUrl === 'string' ? evidence.opikTraceUrl : null,
+        };
+      }),
       total,
       page,
       limit,
@@ -86,12 +116,34 @@ export class AiopsService {
         rcaReports: {
           orderBy: { createdAt: 'desc' },
         },
+        timers: {
+          orderBy: { createdAt: 'desc' },
+        },
+        auditLogs: {
+          orderBy: { executedAt: 'desc' },
+        },
       },
     });
 
     if (!incident) {
       throw new Error(`Incidente com ID ${id} não encontrado.`);
     }
+
+    const inboxRows = this.db.aiopsEventInbox
+      ? await this.db.aiopsEventInbox.findMany({
+          where: {
+            OR: [{ incidentId: incident.id }, { entityKey: `service:${incident.serviceName}` }],
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 25,
+        })
+      : [];
+
+    const latestRca = incident.rcaReports[0];
+    const latestEvidence = (latestRca?.evidencePayload ?? {}) as Record<string, unknown>;
+    const specialists = Array.isArray(latestEvidence.specialistsConsulted)
+      ? latestEvidence.specialistsConsulted.map((s) => String(s))
+      : [];
 
     return {
       id: incident.id,
@@ -104,6 +156,15 @@ export class AiopsService {
       traceId: incident.traceId,
       detectedAt: incident.detectedAt.toISOString(),
       resolvedAt: incident.resolvedAt?.toISOString() ?? null,
+      version: incident.version,
+      stageGeneration: incident.stageGeneration,
+      followupsInStage: incident.followupsInStage,
+      latestClassification: (latestRca?.classification as RcaClassification | undefined) ?? null,
+      specialistsConsulted: specialists,
+      opikTraceId:
+        typeof latestEvidence.opikTraceId === 'string' ? latestEvidence.opikTraceId : null,
+      opikTraceUrl:
+        typeof latestEvidence.opikTraceUrl === 'string' ? latestEvidence.opikTraceUrl : null,
       rcaReports: incident.rcaReports.map((r) => ({
         id: r.id,
         incidentId: r.incidentId,
@@ -114,6 +175,48 @@ export class AiopsService {
         suggestedActions:
           r.suggestedActions as unknown as AiopsRcaReportResponse['suggestedActions'],
         createdAt: r.createdAt.toISOString(),
+      })),
+      inboxEvents: inboxRows.map((row) => {
+        const payloadObj = (row.payload ?? {}) as Record<string, unknown>;
+        const summary =
+          typeof payloadObj.triggerMessage === 'string'
+            ? payloadObj.triggerMessage
+            : typeof payloadObj.reason === 'string'
+              ? payloadObj.reason
+              : row.eventType;
+        return {
+          id: row.id,
+          idempotencyKey: row.idempotencyKey,
+          entityKey: row.entityKey,
+          incidentId: row.incidentId,
+          eventType: row.eventType,
+          status: row.status,
+          attempts: row.attempts,
+          lockedBy: row.lockedBy,
+          expectedGeneration: row.expectedGeneration,
+          payloadSummary: summary,
+          createdAt: row.createdAt.toISOString(),
+          processedAt: row.processedAt?.toISOString() ?? null,
+        };
+      }),
+      timers: (incident.timers ?? []).map((t) => ({
+        id: t.id,
+        incidentId: t.incidentId,
+        serviceName: incident.serviceName,
+        expectedGeneration: t.expectedGeneration,
+        reason: t.reason,
+        status: t.status,
+        fireAt: t.fireAt.toISOString(),
+        createdAt: t.createdAt.toISOString(),
+      })),
+      actionAudits: (incident.auditLogs ?? []).map((a) => ({
+        id: a.id,
+        executedByEmail: a.executedByEmail,
+        actionType: a.actionType,
+        targetResource: a.targetResource,
+        executionStatus: a.executionStatus,
+        aiRationale: a.aiRationale,
+        executedAt: a.executedAt.toISOString(),
       })),
     };
   }
@@ -956,7 +1059,14 @@ Deseja aprofundar em algum dos pilares específicos (Kubernetes, Logs do Loki, M
     userId: string,
     request: AiopsChatSendRequest,
     m2mToken?: string
-  ): Promise<{ message: string; rcaSummary?: string; suggestedActions?: unknown[] }> {
+  ): Promise<{
+    message: string;
+    rcaSummary?: string;
+    suggestedActions?: unknown[];
+    specialistsConsulted?: string[];
+    opikTraceId?: string | null;
+    opikTraceUrl?: string | null;
+  }> {
     const { incidentId, serviceContext, content } = request;
 
     // Salva a mensagem do usuário
@@ -972,6 +1082,9 @@ Deseja aprofundar em algum dos pilares específicos (Kubernetes, Logs do Loki, M
     let assistantResponse = '';
     let rcaSummary: string | undefined;
     let suggestedActions: unknown[] | undefined;
+    let specialistsConsulted: string[] | undefined;
+    let opikTraceId: string | null | undefined;
+    let opikTraceUrl: string | null | undefined;
     let delegatedToAiService = false;
 
     // 1. Tenta delegar ao SRE Supervisor Agent no ai-service via Tool Calling nativo MCP e JWT M2M (ADR-012)
@@ -1007,13 +1120,18 @@ Deseja aprofundar em algum dos pilares específicos (Kubernetes, Logs do Loki, M
         },
         {
           headers,
-          timeout: 25000,
+          timeout: 180000,
         }
       );
 
       if (response.data?.message) {
         assistantResponse = response.data.message;
         suggestedActions = response.data.suggestedActions ?? undefined;
+        specialistsConsulted = Array.isArray(response.data.specialistsConsulted)
+          ? response.data.specialistsConsulted.map((s: unknown) => String(s))
+          : undefined;
+        opikTraceId = response.data.opikTraceId ?? null;
+        opikTraceUrl = response.data.opikTraceUrl ?? null;
         delegatedToAiService = true;
       }
     } catch {
@@ -1088,15 +1206,26 @@ Deseja aprofundar em algum dos pilares específicos (Kubernetes, Logs do Loki, M
       }
     }
 
-    // Salva a resposta do assistente
+    // Salva a resposta do assistente com metadados de rastreabilidade Opik e especialistas
+    const hasMetadata =
+      Boolean(suggestedActions) ||
+      Boolean(specialistsConsulted && specialistsConsulted.length > 0) ||
+      Boolean(opikTraceId);
     await this.db.aiopsChatMessage.create({
       data: {
         incidentId: incidentId ?? null,
         userId,
         role: 'assistant',
         content: assistantResponse,
-        toolCalls: suggestedActions
-          ? (JSON.parse(JSON.stringify({ actions: suggestedActions })) as Prisma.InputJsonValue)
+        toolCalls: hasMetadata
+          ? (JSON.parse(
+              JSON.stringify({
+                actions: suggestedActions,
+                specialistsConsulted,
+                opikTraceId,
+                opikTraceUrl,
+              })
+            ) as Prisma.InputJsonValue)
           : Prisma.JsonNull,
       },
     });
@@ -1105,6 +1234,9 @@ Deseja aprofundar em algum dos pilares específicos (Kubernetes, Logs do Loki, M
       message: assistantResponse,
       rcaSummary,
       suggestedActions,
+      specialistsConsulted,
+      opikTraceId,
+      opikTraceUrl,
     };
   }
 }

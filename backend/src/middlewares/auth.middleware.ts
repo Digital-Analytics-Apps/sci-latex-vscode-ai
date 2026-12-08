@@ -8,6 +8,12 @@ export interface UserPayload {
   role: Role;
   purpose?: string;
   documentId?: string;
+  type?: 'SERVICE' | 'USER';
+  scopes?: string[];
+  actor?: {
+    userId: string;
+    email: string;
+  };
 }
 
 declare module '@fastify/jwt' {

@@ -86,10 +86,12 @@ Reúne o raciocínio formal e técnico que sustenta a engenharia do SCIA:
   * [`ADR-017`](architecture/adrs/adr-017-latex-templates-governance-and-storage-architecture.md): Governança de Templates LaTeX e Storage Architecture.
   * [`ADR-018`](architecture/adrs/adr-018-aiops-copilot-mcp-root-cause-analysis-admin-center.md): AIOps Copilot com MCP, Agentes Especialistas e Governança HITL.
   * [`ADR-019`](architecture/adrs/adr-019-service-topology-visualizer-real-time-inter-service-telemetry-react-flow.md): Visualizador de Topologia de Microsserviços com Telemetria SSE em Tempo Real.
+  * [`ADR-020`](architecture/adrs/adr-020-aiops-always-on-sentinel-and-hierarchical-agent-team.md): Evolução do AIOps Copilot para Sentinela *Always-On* (4 Gavetas ACID + 4 Escudos) e Time Hierárquico de Especialistas em Quarentena de Contexto.
 * **[Análises Comparativas](architecture/analysis/):**
   * [`ANALISE_POSTGRES_VS_MONGODB_PACELC.md`](architecture/analysis/ANALISE_POSTGRES_VS_MONGODB_PACELC.md): Trade-offs de Teorema PACELC, latência e consistência.
   * [`ANALISE_ESCALABILIDADE_RECUPERACAO_POSTGRES.md`](architecture/analysis/ANALISE_ESCALABILIDADE_RECUPERACAO_POSTGRES.md): Estratégia de failover, pooling e recuperação de desastres.
   * [`ANALISE_TECNICA_EDITOR_COLABORATIVO_SCIA.md`](architecture/analysis/ANALISE_TECNICA_EDITOR_COLABORATIVO_SCIA.md): Avaliação de OT vs CRDT, consumo de memória e latência do CodeMirror 6.
+  * [`ANALISE_ARQUITETURA_AGENTES_ALWAYS_ON_SCIA.md`](architecture/analysis/ANALISE_ARQUITETURA_AGENTES_ALWAYS_ON_SCIA.md): Auditoria das 5 lacunas dos agentes de IA (SciAI & AIOps) e proposta evolutiva *Always-On* compatível com PgBouncer (:6543).
 * **[Banco de Dados](architecture/database/):**
   * [`DATABASE.md`](architecture/database/DATABASE.md): Schema canônico (14 tabelas), relacionamentos, índices e convenções Prisma.
   * [`FAQ_BANCO_DE_DADOS_ESPECIALISTAS.md`](architecture/database/FAQ_BANCO_DE_DADOS_ESPECIALISTAS.md): Guia de defesa técnica para sabatinas com especialistas de dados.

@@ -1,12 +1,18 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../../db/prisma';
 import { McpGatewayService } from '../../../infra/mcp/mcp-gateway.service';
+import {
+  IAiopsAlwaysOnRepository,
+  PrismaAiopsAlwaysOnRepository,
+} from '../../../repositories/aiops-always-on.repository';
 import { AiopsActionExecutionRequest, AiopsActionExecutionResponse } from './aiops.schemas';
+import { AiopsSentinelService } from './aiops-sentinel.service';
 
 export class ActionAuditService {
   constructor(
     private readonly mcpGateway: McpGatewayService = new McpGatewayService(),
-    private readonly db = prisma
+    private readonly db = prisma,
+    private readonly alwaysOnRepository?: IAiopsAlwaysOnRepository
   ) {}
 
   async executeRemediationAction(
@@ -79,6 +85,23 @@ export class ActionAuditService {
       throw new Error(`Falha na execução da remediação: ${outputDetails}`);
     }
 
+    // ADR-020: Ao mitigar com sucesso um incidente rastreado, avança para MITIGATED (geracao + 1)
+    // e agenda automaticamente um Timer Durável de 10 minutos para validar a cura!
+    let postMitigationTimerScheduled = false;
+    if (executionStatus === 'SUCCESS' && incidentId) {
+      const repo =
+        this.alwaysOnRepository ??
+        ('aiopsTimer' in this.db ? new PrismaAiopsAlwaysOnRepository(this.db) : undefined);
+      if (repo) {
+        const timerRes = await repo.schedulePostMitigationCheck(
+          incidentId,
+          AiopsSentinelService.POST_MITIGATION_DELAY_MINUTES,
+          new Date()
+        );
+        postMitigationTimerScheduled = timerRes.scheduled;
+      }
+    }
+
     return {
       auditId: auditRecord.id,
       actionType: auditRecord.actionType,
@@ -86,6 +109,7 @@ export class ActionAuditService {
       executionStatus: auditRecord.executionStatus,
       message: outputDetails,
       executedAt: auditRecord.executedAt.toISOString(),
+      ...(postMitigationTimerScheduled ? { postMitigationTimerScheduled: true } : {}),
     };
   }
 }

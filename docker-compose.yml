@@ -98,39 +98,40 @@ services:
       context: ./ai-service
       dockerfile: Dockerfile
     container_name: sci_latex_ai_service
+    network_mode: host
     restart: always
-    ports:
-      - "8000:8000"
     env_file:
       - ./ai-service/.env
     environment:
       ENVIRONMENT: development
       HOST: "0.0.0.0"
       PORT: 8000
-      BACKEND_API_URL: http://backend:3333
-      REDIS_URL: redis://redis:6379
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://127.0.0.1:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+      OLLAMA_NUM_CTX: 4096
+      BACKEND_API_URL: http://127.0.0.1:3333
+      REDIS_URL: redis://127.0.0.1:6379
       INTERNAL_SERVICE_KEY: scia-internal-secret-change-in-production
       JWT_SECRET: super-secret-jwt-key-change-in-production
-      OPIK_URL_OVERRIDE: ${OPIK_URL_OVERRIDE:-http://host.docker.internal:5174/api}
-      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://host.docker.internal:9090}
-      LOKI_URL: ${LOKI_URL:-http://host.docker.internal:3100}
-      GLITCHTIP_URL: ${GLITCHTIP_URL:-http://host.docker.internal:8005}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/sci_latex_db?schema=public}
-      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
-      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      POSTGRES_DB: ${POSTGRES_DB:-sci_latex_db}
-      PGBOUNCER_HOST: ${PGBOUNCER_HOST:-pgbouncer}
-      PGBOUNCER_PORT: ${PGBOUNCER_PORT:-6543}
+      OPIK_URL_OVERRIDE: http://127.0.0.1:5174/api
+      PROMETHEUS_URL: http://127.0.0.1:9090
+      LOKI_URL: http://127.0.0.1:3100
+      GLITCHTIP_URL: http://127.0.0.1:8005
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sci_latex_db?schema=public
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: sci_latex_db
+      PGBOUNCER_HOST: 127.0.0.1
+      PGBOUNCER_PORT: 6543
     volumes:
       - ./ai-service:/app
       - /app/.venv
     depends_on:
       redis:
         condition: service_healthy
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 10s
@@ -163,7 +164,7 @@ services:
       LANGUAGETOOL_TIMEOUT_MS: 25000
       LANGUAGETOOL_CACHE_TTL_SECONDS: 120
       LANGUAGETOOL_MAX_TEXT_CHARS: 100000
-      AI_SERVICE_URL: http://ai-service:8000
+      AI_SERVICE_URL: http://host.docker.internal:8000
       PROMETHEUS_URL: ${PROMETHEUS_URL:-http://host.docker.internal:9090}
       LOKI_URL: ${LOKI_URL:-http://host.docker.internal:3100}
       OPIK_URL: ${OPIK_URL:-http://host.docker.internal:8081}

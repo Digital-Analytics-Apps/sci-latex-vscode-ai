@@ -55,7 +55,7 @@ class Settings(BaseSettings):
         return [self.BACKEND_CORS_ORIGINS]
 
     # Provedor de LLM Ativo ("gemini" | "openai" | "ollama") - Sem fallback automático silencioso
-    LLM_PROVIDER: Literal["gemini", "openai", "ollama"] = "gemini"
+    LLM_PROVIDER: Literal["gemini", "openai", "ollama"] = "ollama"
 
     # 1. Google Gemini
     GEMINI_API_KEY: str | None = None
@@ -65,17 +65,20 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str | None = None
     OPENAI_MODEL: str = "gpt-4o-mini"
 
-    # 3. Ollama Local
-    OLLAMA_BASE_URL: str | None = None
+    # 3. Ollama Local (Padrão em máquina local — 4096 tokens cabem 100% em GPUs 4GB graças ao Context Quarantine)
+    OLLAMA_BASE_URL: str | None = "http://localhost:11434"
     OLLAMA_MODEL: str = "qwen3.5:4b"
-    OLLAMA_NUM_CTX: int = 16384
+    OLLAMA_NUM_CTX: int = 4096
+    OLLAMA_REASONING: bool = False
 
     # Ferramentas de Busca Opcionais
     TAVILY_API_KEY: str | None = None
 
     # Opik / Observabilidade e Rastreabilidade de LLM (Comet ML)
     OPIK_URL_OVERRIDE: str | None = None
+    OPIK_PUBLIC_URL_OVERRIDE: str = "http://localhost:5174/api"
     OPIK_PROJECT_NAME: str = "scia-academic-copilot"
+    OPIK_AIOPS_PROJECT_NAME: str = "scia-aiops-sentinel"
     OPIK_WORKSPACE: str = "default"
 
     # AIOps Observability MCP Gateways & Database

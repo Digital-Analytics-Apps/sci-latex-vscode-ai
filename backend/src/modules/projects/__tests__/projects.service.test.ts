@@ -28,6 +28,7 @@ class InMemoryProjectsRepository implements IProjectsRepository {
       backupConferenceName: data.backupConferenceName ?? null,
       backupConferenceDate: data.backupConferenceDate ?? null,
       templateId: data.templateId ?? null,
+      mainEntryPath: data.mainEntryPath ?? 'main.tex',
       doi: null,
       publicationUrl: null,
       datasetUrl: null,

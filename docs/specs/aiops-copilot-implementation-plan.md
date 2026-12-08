@@ -1,8 +1,8 @@
 # Plano de Implementação: AIOps Copilot no SCIA Admin Center
 
 - **Documento:** `aiops-copilot-implementation-plan.md`
-- **Referência:** [ADR-012](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-012-m2m-security-evolution.md), [ADR-013](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-013-observabilidade-on-premise-licenca-zero.md), [ADR-014](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-014-painel-admin-saude-e-metricas-aplicacao.md) e [ADR-018](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-018-aiops-copilot-mcp-root-cause-analysis-admin-center.md)
-- **Status:** PLANEJADO & PRONTO PARA EXECUÇÃO
+- **Referência:** [ADR-012](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-012-m2m-security-evolution.md), [ADR-013](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-013-observabilidade-on-premise-licenca-zero.md), [ADR-014](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-014-painel-admin-saude-e-metricas-aplicacao.md), [ADR-018](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-018-aiops-copilot-mcp-root-cause-analysis-admin-center.md) e [ADR-020](file:///home/gilson-russo/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-020-aiops-always-on-sentinel-and-hierarchical-agent-team.md)
+- **Status:** IMPLEMENTADO E VALIDADO EM EXECUÇÃO REAL (ADR-018 & ADR-020 — Branch `feature/aiops-always-on-agent-team`)
 - **Alvo:** Frontend React (`src/features/admin/`), Backend Fastify (`src/modules/admin/aiops/`), Prisma (`schema.prisma`), `ai-service` e MCP Gateway
 
 ---
@@ -168,16 +168,27 @@ flowchart TD
 
 ---
 
-### 🚀 Fase 6: Testes Automatizados e Homologação
-- [ ] **6.1. Testes Unitários de Backend (Vitest):**
-  - Testes do `AiopsService` validando a matriz de classificação (cenários de OOMKilled vs. Cenários de 500 do Fastify).
-  - Testes do `ActionAuditService` garantindo que comandos fora da allowlist são sumariamente rejeitados com erro 403.
-  - Testes do `McpGatewayService` validando o tratamento de indisponibilidade de ferramentas.
-- [ ] **6.2. Testes de Integração de Rotas:**
-  - Teste de autenticação exigindo `Role.ADMIN`.
-- [ ] **6.3. Testes de Frontend (Vitest + Testing Library):**
-  - Renderização do drawer de chat.
-  - Renderização do card de ação e disparo da mutação com confirmação humana.
+### ✅ Fase 6: Testes Automatizados e Homologação
+- [x] **6.1. Testes Unitários de Backend (Vitest):**
+  - Testes do `AiopsService`, `ActionAuditService` e `AiopsSentinelService` (4 escudos + ciclo *Claim-Think-Commit* + auto-resolução pós-mitigação — `117/117` testes aprovados).
+- [x] **6.2. Testes do Time Hierárquico de Agentes (`ai-service` Pytest):**
+  - `tests/test_aiops_team.py` validando delegação para os 6 especialistas em quarentena de contexto, autenticação JWT M2M e instanciação local do `ChatOllama` (`16/16` testes aprovados).
+- [x] **6.3. Testes de Frontend (Vitest + Testing Library):**
+  - `AIOpsActionCard.test.tsx` e `AIOpsAlwaysOnCard.test.tsx` validando contadores das 4 gavetas ACID, streaming SSE de etapas ao vivo e link direto para o trace no Opik (`20/20` testes aprovados).
+
+---
+
+### ✅ Fase 7: Motor Always-On, Streaming SSE Ao Vivo, Aba `8. AIOps & Incidentes` & Opik Tracing (ADR-020)
+- [x] **7.1. Gavetas Duráveis & Escudos no Prisma (`backend/prisma/schema.prisma`):**
+  - `AiopsEventInbox`, `AiopsTimer`, `AiopsOutbox` e colunas `version` (OCC), `stageGeneration` (Epoch Gate) e `followupsInStage` (Guardrail) em `AiopsIncident`.
+- [x] **7.2. Time de 6 Especialistas + Ollama Local (`ai-service/`):**
+  - `team_tools.py` com propagação de `RunnableConfig`, `sre_supervisor.py` com delegação cirúrgica, `live_progress.py` (`AiopsLiveProgressCallback` com resolução por `parent_run_id`) e configuração padrão `LLM_PROVIDER=ollama` (`qwen3.5:4b`, `OLLAMA_NUM_CTX=4096`, `OLLAMA_REASONING=False`).
+- [x] **7.3. Streaming SSE de Etapas, Ledger Bruto & Simulador (`backend/src/modules/admin/aiops/`):**
+  - `POST /api/v1/admin/aiops/alerts/webhook` (M2M), `POST /api/v1/admin/aiops/sentinel/simulate`, `GET /api/v1/admin/aiops/sentinel/status`, `GET /api/v1/admin/aiops/sentinel/ledger`, `POST /api/v1/admin/aiops/sentinel/tick` e `POST /api/v1/admin/aiops/sentinel/tick/stream` (SSE).
+- [x] **7.4. Central Visual `8. AIOps & Incidentes` (`frontend/src/features/admin/`):**
+  - `AIOpsSentinelTab.tsx` integrada na `AdminCenterPage.tsx` (com atalho compacto em `InfrastructureTab.tsx`), unindo `AIOpsAlwaysOnCard.tsx` (console SSE ao vivo + simulador), `GenericDataGrid` de histórico de incidentes (`useTableFilters` + `TableHeaderFilterToolbar`), sub-aba de auditoria das 4 gavetas ACID + escudos interceptados e `AIOpsIncidentDossierModal.tsx`.
+- [x] **7.5. Observabilidade Hierárquica Dedicada no Opik (`scia-aiops-sentinel`):**
+  - `get_aiops_opik_tracer` e `flush_and_extract_opik_trace` em `app/core/opik_tracer.py`, registrando árvore aninhada completa de *spans* e retornando `opikTraceId` / `opikTraceUrl` clicáveis no Card, na DataGrid, no Dossiê e no `AIOpsChatDrawer.tsx`.
 
 ---
 
@@ -192,3 +203,8 @@ flowchart TD
 | Rotas no BFF Fastify (`/aiops/*`) | [ADR-014](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-014-painel-admin-saude-e-metricas-aplicacao.md) | Frontend não acessa portas de infra diretamente |
 | Drawer Lateral no Admin Center | [ADR-014](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-014-painel-admin-saude-e-metricas-aplicacao.md) | Integração fluida na Área 3 de Infraestrutura |
 | Matriz RCA (Infra vs. App) | [ADR-018](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-018-aiops-copilot-mcp-root-cause-analysis-admin-center.md) | Classificação determinística da causa-raiz |
+| `AiopsEventInbox`, `AiopsTimer`, `AiopsOutbox` | [ADR-020](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-020-aiops-always-on-sentinel-and-hierarchical-agent-team.md) | Execução durável Tier 1 compatível com PgBouncer (:6543) |
+| `team_tools.py`, `sre_supervisor.py` & `live_progress.py` | [ADR-020](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-020-aiops-always-on-sentinel-and-hierarchical-agent-team.md) | Time hierárquico de 6 especialistas + streaming SSE de etapas |
+| Webhook `/alerts/webhook`, `/sentinel/tick/stream` & `/sentinel/ledger` | [ADR-020](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-020-aiops-always-on-sentinel-and-hierarchical-agent-team.md) | Gatilho duplo, telemetria em tempo real e auditoria das 4 gavetas ACID |
+| `AIOpsSentinelTab.tsx`, `AIOpsAlwaysOnCard.tsx` & `AIOpsIncidentDossierModal.tsx` | [ADR-020](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-020-aiops-always-on-sentinel-and-hierarchical-agent-team.md) | Aba `8. AIOps & Incidentes` com `GenericDataGrid` e Dossiê RCA |
+| `opik_tracer.py` (`scia-aiops-sentinel`) | [ADR-013](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-013-observabilidade-on-premise-licenca-zero.md) / [ADR-020](file:///mnt/c0b6217c-c2f3-4c1f-8ba2-c8d177f718a9/development/professional/sci-latex-vscode/docs/architecture/adrs/adr-020-aiops-always-on-sentinel-and-hierarchical-agent-team.md) | Árvore hierárquica de spans + sessões (`thread_id`) e link direto para o Opik |

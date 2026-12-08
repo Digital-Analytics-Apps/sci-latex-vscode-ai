@@ -1,8 +1,23 @@
 # 📌 Status de Desenvolvimento & Guia de Retomada (`STATUS.md`)
 
 **Projeto:** SCIA — Scientific Collaboration and Intelligent Assistance (`sci-latex-vscode`)  
-**Última Atualização:** 29 de Novembro de 2026  
-**Status Geral do Projeto:** 🟢 **Refatoração Canônica do Editor Colaborativo Concluída: `@codemirror/collab` Puro, 3 Estados, Histórico em 4 Camadas (Autosave vs. Snapshots/Labels estilo Overleaf), Fencing Incondicional e Suíte de Benchmarks 100% Aprovada.**
+**Última Atualização:** 07 de Dezembro de 2026  
+**Status Geral do Projeto:** 🟢 **AIOps Sentinela "Always-On", Card no Admin Center & Ollama Local (`qwen3.5:4b`) Concluídos (ADR-020): 4 Gavetas ACID, 4 Escudos, Time de 6 Especialistas e 100% dos Testes/Builds Aprovados.**
+- **Evolução do Subsistema AIOps para Arquitetura Always-On & Time de Agentes (ADR-020 — Branch `feature/aiops-always-on-agent-team`):**
+  1. **Time Hierárquico de 6 Especialistas em Quarentena de Contexto (`ai-service/app/agents/aiops/`):**
+     - `team_tools.py` encapsula os 6 especialistas (`k8s`, `postgres`, `prometheus`, `loki`, `glitchtip`, `opik`) como ferramentas isoladas; o `sre_supervisor.py` atua como Comandante escolhendo seletivamente quais acionar sem poluir a janela de contexto.
+     - Novo endpoint M2M `POST /internal/v1/aiops/triage` autenticado por JWT (`ADR-012`), coberto por `tests/test_aiops_team.py` (16/16 testes aprovados no `pytest`).
+  2. **LLM Local via Ollama Configurado por Padrão (`ai-service` + `docker-compose.yml`):**
+     - `LLM_PROVIDER=ollama` com `OLLAMA_MODEL=qwen3.5:4b` e `OLLAMA_REASONING=False` (otimizando latência de *tool calling*), suportando execução nativa no host (`http://localhost:11434`) e em container Docker (`http://host.docker.internal:11434`).
+  3. **Motor Always-On Tier 1 Compatível com PgBouncer (`:6543` — `backend/src/modules/admin/aiops/`):**
+     - Modelos Prisma `AiopsEventInbox`, `AiopsTimer` e `AiopsOutbox` + colunas `version` (OCC), `stageGeneration` (Epoch Guard) e `followupsInStage` (Guardrail) em `AiopsIncident`.
+     - Gatilho duplo sem desperdício de tokens: Webhook M2M `POST /api/v1/admin/aiops/alerts/webhook` (com *cooldown* de 15m contra tempestades de alertas) + Porteiro Passivo determinístico (`pollPassiveTelemetryAnomalies`).
+     - Validação automática pós-mitigação: ao aprovar ação em `/actions/execute`, agenda-se Timer Durável de 10 minutos que transiciona autonomamente `MITIGATED -> RESOLVED` quando os pods normalizam.
+     - Coberto por `aiops-sentinel.service.test.ts` (117/117 testes `vitest` aprovados, `tsc` e `eslint` com 0 erros/warnings).
+  4. **Central Visual "8. AIOps & Incidentes", Console SSE Ao Vivo, DataGrid de Histórico & Opik Tracing (`frontend/` + `ai-service/` + `backend/`):**
+     - Instrumentação hierárquica completa no Opik (`scia-aiops-sentinel` em `opik_tracer.py` + `live_progress.py` + propagação de `RunnableConfig` em `team_tools.py`), agrupando sessões por `thread_id` (`incident:<id>` e `aiops-chat:<userId>`) e retornando `opikTraceUrl` clicável direto na UI.
+     - Streaming SSE em tempo real (`POST /internal/v1/aiops/triage/stream` e `POST /api/v1/admin/aiops/sentinel/tick/stream`) revelando passo a passo no `AIOpsAlwaysOnCard.tsx` qual agente especialista e qual ferramenta MCP estão em execução, além de botões de simulação com 1 clique.
+     - Nova aba dedicada **`8. AIOps & Incidentes`** (`AIOpsSentinelTab.tsx` + `AIOpsIncidentDossierModal.tsx`) com `GenericDataGrid` de histórico de incidentes (filtros sincronizados na URL via `useTableFilters`), sub-aba de auditoria bruta das 4 gavetas ACID + interceptações dos escudos (`Idempotência`, `Cooldown`, `Epoch Gate`) e atalho compacto preservado em `InfrastructureTab.tsx`.
 - **Auditoria & Refatoração do Editor Colaborativo (Fases 1 a 8 do PLAN_EDITOR_COLLAB_REFACTOR.md):**
   1. **Separação Explícita dos 3 Estados Arquiteturais:**
      - **Estado 1 (`getSyncedVersion`):** Versão sincronizada pelo `@codemirror/collab` no cliente (ViewPlugin).
@@ -61,7 +76,7 @@
 > **Consulte esta seção sempre que iniciar ou retomar uma sessão de desenvolvimento.** Ela indica exatamente a última alteração realizada e qual o primeiro comando/tarefa a ser executado.
 
 ### 🔍 Estado Atual da Aplicação
-  * **Branch Ativa:** `dev`
+  * **Branch Ativa:** `feature/aiops-always-on-agent-team`
   * **Refatoração Canônica do Editor Colaborativo & 3 Estados (Concluído & Validado):**
     * **Invariantes do `@codemirror/collab`:** Motor puramente baseado no protocolo oficial do CodeMirror 6, eliminando definitivamente engines duais (`APPLY_DELTA`/`editorStateCache.ts`).
     * **Distinção Rígida dos 3 Estados:**
